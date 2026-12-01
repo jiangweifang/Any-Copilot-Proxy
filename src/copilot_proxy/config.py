@@ -118,6 +118,9 @@ class AntigravitySettings:
     enabled: bool = False
     binary_path: str = ""
     profile_mode: str = "shared"
+    excluded_models: tuple[str, ...] = ()
+    context_window: int = 144000
+    max_output_tokens: int = 16000
 
     @classmethod
     def load(cls, root: Path) -> AntigravitySettings:
@@ -137,7 +140,22 @@ class AntigravitySettings:
         profile_mode = data.get("profileMode", "shared")
         if profile_mode not in ("shared", "isolated"):
             raise ValueError("Antigravity profileMode must be 'shared' or 'isolated'.")
-        return cls(enabled, binary_path.strip(), profile_mode)
+        excluded_models = data.get("excludedModels", [])
+        if (not isinstance(excluded_models, list) or
+                any(not isinstance(model, str) or not model.startswith("agy/") or
+                    not model[4:].strip() or model != model.strip() or "\x00" in model
+                    for model in excluded_models)):
+            raise ValueError("Antigravity excludedModels must be a list of agy/ model IDs.")
+        context_window = data.get("contextWindow", 144000)
+        max_output_tokens = data.get("maxOutputTokens", 16000)
+        if (type(context_window) is not int or type(max_output_tokens) is not int or
+                not 0 < max_output_tokens < context_window):
+            raise ValueError("Antigravity contextWindow and maxOutputTokens must be positive integers, with output smaller than context.")
+        return cls(
+            enabled=enabled, binary_path=binary_path.strip(), profile_mode=profile_mode,
+            excluded_models=tuple(dict.fromkeys(excluded_models)),
+            context_window=context_window, max_output_tokens=max_output_tokens,
+        )
 
 
 @dataclass(frozen=True)

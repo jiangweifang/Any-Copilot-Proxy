@@ -9,9 +9,9 @@ import signal
 import sys
 import time
 
-from .config import UserStore
+from .config import UserStore, atomic_write
 from .platforms import clean_installation, install_startup
-from .runtime import Runtime, control_request, safe_error, serve
+from .runtime import Runtime, control_request, public_model, safe_error, serve
 
 
 async def run_server(store: UserStore):
@@ -41,9 +41,56 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Any-Copilot-Proxy: desktop and headless multi-channel AI gateway")
     result.add_argument("command", nargs="?", default="status", choices=("serve", "login", "logout", "status", "start", "stop", "shutdown", "models",
                                                                       "proxy-get", "proxy-set", "proxy-test", "install", "uninstall",
-                                                                      "agy-login", "agy-logout", "agy-status", "agy-install"))
+                                                                      "agy-login", "agy-logout", "agy-status", "agy-install", "agy-vscode-config"))
     result.add_argument("--root", type=Path, default=Path.cwd(), help="Installation directory containing adapter-config.json")
+    result.add_argument("--output", type=Path, help="For agy-vscode-config: merge into this chatLanguageModels.json")
     return result
+
+
+async def agy_vscode_config(runtime: Runtime, output: Path | None = None):
+    models = await runtime.agy_models(True)
+    settings = runtime.agy_settings()
+    entries = []
+    for model in models:
+        if model.get("legacy"):
+            continue
+        entry = public_model(model)
+        entry.pop("object")
+        entry.pop("owned_by")
+        entry.update(
+            name=f"Antigravity \u00b7 {entry['name']}",
+            url=f"{runtime.listener.base_url}/chat/completions",
+            contextWindow=settings.context_window,
+            maxInputTokens=settings.context_window - settings.max_output_tokens,
+            maxOutputTokens=settings.max_output_tokens,
+        )
+        if not entry["supportsReasoningEffort"]:
+            entry.pop("supportsReasoningEffort")
+        entries.append(entry)
+    provider = {
+        "name": "Google Antigravity", "vendor": "customendpoint",
+        "apiKey": "unused", "apiType": "chat-completions", "models": entries,
+    }
+    if output is None:
+        print(json.dumps([provider], ensure_ascii=False, indent=2))
+        return
+    output = output.expanduser()
+    original = output.read_bytes() if output.exists() else None
+    document = json.loads(original.decode("utf-8-sig")) if original is not None else []
+    if not isinstance(document, list) or any(not isinstance(item, dict) for item in document):
+        raise ValueError("VS Code model configuration must be an array of provider objects.")
+    matches = [item for item in document if item.get("vendor") == provider["vendor"] and item.get("name") == provider["name"]]
+    if len(matches) > 1:
+        raise ValueError("Multiple Google Antigravity provider groups found; resolve duplicates before syncing.")
+    if matches:
+        matches[0].update(provider)
+        matches[0].pop("url", None)
+    else:
+        document.append(provider)
+    if (output.read_bytes() if output.exists() else None) != original:
+        raise ValueError("VS Code model configuration changed during sync; retry without editing the file.")
+    atomic_write(output, (json.dumps(document, ensure_ascii=False, indent="\t") + "\n").encode("utf-8"))
+    print(f"Updated {len(entries)} Antigravity models in {output}.")
 
 
 async def login_local(runtime: Runtime):
@@ -97,7 +144,7 @@ async def agy_install_local(runtime: Runtime):
     print(f"Antigravity CLI installed at {info['installedPath']}.", flush=True)
 
 
-async def dispatch(command: str, store: UserStore, request: dict):
+async def dispatch(command: str, store: UserStore, request: dict, *, output: Path | None = None):
     if command in ("logout", "agy-logout"):
         prompt = ("Sign out of Antigravity and stop its active requests? [y/N]: "
                   if command == "agy-logout" else
@@ -131,7 +178,7 @@ async def dispatch(command: str, store: UserStore, request: dict):
             raise RuntimeError("Stop the legacy Node service before uninstalling.")
         print(await asyncio.to_thread(clean_installation, store))
         return
-    if remote and command != "install":
+    if remote and command not in ("install", "agy-vscode-config"):
         result = await asyncio.to_thread(control_request, store, request)
         if command == "login":
             print(f"Open {result['verificationUri']} and enter {result['deviceCode']}", flush=True)
@@ -175,7 +222,7 @@ async def dispatch(command: str, store: UserStore, request: dict):
         return
     if command in ("start", "shutdown"):
         raise ConnectionError("Run 'serve' or open the desktop application first.")
-    if command not in ("status", "proxy-get", "agy-status"):
+    if command not in ("status", "proxy-get", "agy-status", "agy-vscode-config"):
         store.ensure()
     runtime = Runtime(store)
     try:
@@ -191,6 +238,8 @@ async def dispatch(command: str, store: UserStore, request: dict):
             await agy_login_local(runtime)
         elif command == "agy-install":
             await agy_install_local(runtime)
+        elif command == "agy-vscode-config":
+            await agy_vscode_config(runtime, output)
         else:
             print(json.dumps(await runtime.execute(request), ensure_ascii=False, indent=2))
     finally:
@@ -202,6 +251,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     store = UserStore(args.root)
     try:
+        if args.output is not None and args.command != "agy-vscode-config":
+            raise ValueError("--output is only supported by agy-vscode-config.")
         if args.command == "serve":
             asyncio.run(run_server(store))
         else:
@@ -211,7 +262,7 @@ def main():
                 if len(value) > 65536:
                     raise ValueError("Proxy input too large.")
                 request["proxy"] = json.loads(value)
-            asyncio.run(dispatch(args.command, store, request))
+            asyncio.run(dispatch(args.command, store, request, output=args.output))
         return 0
     except (KeyboardInterrupt, asyncio.CancelledError):
         print("Stopped.", file=sys.stderr)

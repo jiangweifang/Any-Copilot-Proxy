@@ -4,13 +4,70 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from copilot_proxy.cli import dispatch, run_server
-from copilot_proxy.config import UserStore
+from copilot_proxy.cli import agy_vscode_config, dispatch, run_server
+from copilot_proxy.config import ListenerSettings, UserStore
+from copilot_proxy.runtime import Runtime
 
 
 class CliTests(unittest.TestCase):
+    def test_generated_vscode_config_uses_discovery_and_preserves_other_providers(self):
+        async def exercise(directory):
+            store = UserStore(Path(directory), Path(directory) / "user")
+            (store.root / "adapter-config.json").write_text(json.dumps({
+                "antigravity": {"contextWindow": 512000, "maxOutputTokens": 16000},
+            }), encoding="utf-8")
+            runtime = Runtime(store)
+            runtime.listener = ListenerSettings("0.0.0.0", 4321, 4322)
+            target = Path(directory) / "chatLanguageModels.json"
+            other = {"name": "Other", "vendor": "customendpoint", "models": [{"id": "untouched"}]}
+            target.write_text(json.dumps([other, {
+                "name": "Google Antigravity", "vendor": "customendpoint",
+                "url": "http://old.example", "models": [{"id": "stale-high"}],
+                "settings": {"agy/new": {"reasoningEffort": "low"}},
+            }]), encoding="utf-8")
+            models = [
+                {"id": "agy/new", "name": "New", "reasoning_values": ["low", "high"], "vision": True},
+                {"id": "agy/plain", "reasoning_values": [], "vision": False},
+                {"id": "agy/new-high", "legacy": True},
+            ]
+            try:
+                with patch.object(runtime, "agy_models", new=AsyncMock(return_value=models)) as discover, redirect_stdout(io.StringIO()):
+                    await agy_vscode_config(runtime, target)
+                    await agy_vscode_config(runtime, target)
+                discover.assert_awaited_with(True)
+                document = json.loads(target.read_text(encoding="utf-8"))
+                self.assertEqual(document[0], other)
+                self.assertEqual(len(document), 2)
+                provider = document[1]
+                self.assertNotIn("url", provider)
+                self.assertEqual(provider["settings"]["agy/new"]["reasoningEffort"], "low")
+                entries = provider["models"]
+                self.assertEqual([entry["id"] for entry in entries], ["agy/new", "agy/plain"])
+                self.assertEqual(entries[0]["url"], "http://127.0.0.1:4321/v1/chat/completions")
+                self.assertEqual(entries[0]["supportsReasoningEffort"], ["low", "high"])
+                self.assertEqual(entries[0]["reasoningEffortFormat"], "chat-completions")
+                for entry in entries:
+                    self.assertEqual(entry["contextWindow"], 512000)
+                    self.assertEqual(entry["maxInputTokens"], 496000)
+                    self.assertEqual(entry["maxOutputTokens"], 16000)
+                    self.assertEqual(entry["maxInputTokens"] + entry["maxOutputTokens"], entry["contextWindow"])
+                self.assertTrue(entries[0]["thinking"])
+                self.assertFalse(entries[1]["thinking"])
+                self.assertFalse(entries[1]["vision"])
+                self.assertNotIn("supportsReasoningEffort", entries[1])
+                for invalid in ('{"models":[]}', '[{"name":"Google Antigravity","vendor":"customendpoint"},{"name":"Google Antigravity","vendor":"customendpoint"}]'):
+                    target.write_text(invalid, encoding="utf-8")
+                    with patch.object(runtime, "agy_models", new=AsyncMock(return_value=models)):
+                        with self.assertRaises(ValueError):
+                            await agy_vscode_config(runtime, target)
+                    self.assertEqual(target.read_text(encoding="utf-8"), invalid)
+            finally:
+                await runtime.close()
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(directory))
+
     def test_sigterm_closes_the_server_without_an_error_exit(self):
         async def exercise():
             loop = asyncio.get_running_loop()

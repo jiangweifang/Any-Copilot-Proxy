@@ -10,6 +10,13 @@
     "password": ""
   },
   "antigravity": {
-    "enabled": true
+    "enabled": true,
+    "contextWindow": 512000,
+    "maxOutputTokens": 16000,
+    "excludedModels": [
+      "agy/gemini-pro-orchestrator-neon",
+      "agy/gemini-pro-orchestrator",
+      "agy/gemini-pro-orchestrator-argon"
+    ]
   }
 }

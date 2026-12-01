@@ -16,7 +16,7 @@ from ..config import AntigravitySettings, ProxySettings, UserStore
 from ..network import UpstreamError
 from ..protocol import ProtocolError
 from .acp import AcpConnection, build_subprocess_env
-from .auth import CLIENT_INFO, acp_command, extract_models, resolve_binary
+from .auth import CLIENT_INFO, acp_command, extract_models, reasoning_metadata, resolve_binary
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +26,7 @@ AGY_HINT_WARNING = (
 )
 DATA_URL_RE = re.compile(r"^data:(image/(?:png|jpeg|gif|webp|bmp));base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_PROMPT_CHARS = 8 * 1024 * 1024
 
 
 def parse_image_block(url: str) -> dict[str, Any]:
@@ -74,6 +75,36 @@ class AntigravityClient:
             return acp_command(binary, store=self.store, profile_mode=settings.profile_mode)
         return self.command_factory(binary)
 
+    async def _select_model(
+        self, conn: AcpConnection, session_id: str, state: dict[str, Any], model: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw_id = model.get("raw_id") or model["id"].removeprefix("agy/")
+        config_id = model.get("config_option_id")
+        if config_id:
+            current = next((option.get("currentValue") for option in state.get("configOptions") or []
+                            if isinstance(option, dict) and option.get("id") == config_id), None)
+            if current == raw_id:
+                return state
+            result = await conn.request(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": config_id, "value": raw_id},
+                timeout=20.0,
+            )
+            if not isinstance(result, dict) or not isinstance(result.get("configOptions"), list):
+                raise UpstreamError(502, "Antigravity did not return model configuration after switching models.")
+            current = next((option.get("currentValue") for option in result["configOptions"]
+                            if isinstance(option, dict) and option.get("id") == config_id), None)
+            if current != raw_id:
+                raise UpstreamError(502, "Antigravity did not apply the requested model.")
+            return result
+        current = (state.get("models") or {}).get("currentModelId")
+        if current == raw_id:
+            return state
+        result = await conn.request(
+            "session/set_model", {"sessionId": session_id, "modelId": raw_id}, timeout=20.0,
+        )
+        return result if isinstance(result, dict) else {}
+
     async def models(self, settings: AntigravitySettings, proxy: ProxySettings) -> list[dict[str, Any]]:
         binary = self._binary(settings)
         env = build_subprocess_env(proxy, store=self.store, profile_mode=settings.profile_mode)
@@ -92,6 +123,20 @@ class AntigravityClient:
                 models = extract_models(session_result, init_result)
                 if not models:
                     raise UpstreamError(503, "No Antigravity models are available for this account.")
+                models = [model for model in models if model["id"] not in settings.excluded_models]
+                if not any(not model.get("legacy") for model in models):
+                    raise UpstreamError(503, "No Antigravity models remain after configured exclusions.")
+                if not isinstance(session_result, dict) or not isinstance(session_result.get("sessionId"), str):
+                    raise UpstreamError(502, "Antigravity ACP did not return a valid sessionId.")
+                state = session_result
+                image_support = bool((init_result or {}).get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"))
+                for model in models:
+                    model["vision"] = image_support
+                    model["reasoning_values"] = []
+                    if model.get("legacy") or not model.get("config_option_id"):
+                        continue
+                    state = await self._select_model(conn, session_result["sessionId"], state, model)
+                    model.update(reasoning_metadata(state))
                 return models
 
     async def chat(
@@ -106,10 +151,11 @@ class AntigravityClient:
             channel="Antigravity",
             max_images=4,
             hint_warning=AGY_HINT_WARNING,
+            native_reasoning=True,
+            max_prompt_chars=MAX_PROMPT_CHARS,
         )
         binary = self._binary(settings)
         env = build_subprocess_env(proxy, store=self.store, profile_mode=settings.profile_mode)
-        raw_model_id = model.get("raw_id") or (model["id"][4:] if model["id"].startswith("agy/") else model["id"])
         response_id = "chatcmpl-" + uuid.uuid4().hex
         created = int(time.time())
         model_id = model["id"]
@@ -158,37 +204,26 @@ class AntigravityClient:
                     raise UpstreamError(502, "Antigravity ACP did not return a valid sessionId.")
                 session_id = session_result["sessionId"]
 
-                current_model = None
-                if isinstance(session_result.get("models"), dict):
-                    current_model = session_result["models"].get("currentModelId")
-                if current_model != raw_model_id:
-                    config_opt_id = model.get("config_option_id")
-                    if config_opt_id:
-                        await conn.request(
-                            "session/set_config_option",
-                            {"sessionId": session_id, "configId": config_opt_id, "value": raw_model_id},
-                            timeout=20.0,
-                        )
-                    else:
-                        await conn.request(
-                            "session/set_model",
-                            {"sessionId": session_id, "modelId": raw_model_id},
-                            timeout=20.0,
-                        )
-
-                if parsed.reasoning_effort and model.get("reasoning_option_id"):
-                    allowed = model.get("reasoning_values") or []
-                    if not allowed or parsed.reasoning_effort in allowed:
-                        with suppress(UpstreamError):
-                            await conn.request(
-                                "session/set_config_option",
-                                {
-                                    "sessionId": session_id,
-                                    "configId": model["reasoning_option_id"],
-                                    "value": parsed.reasoning_effort,
-                                },
-                                timeout=15.0,
-                            )
+                state = await self._select_model(conn, session_id, session_result, model)
+                if parsed.reasoning_effort is not None:
+                    capability = reasoning_metadata(state) if not model.get("legacy") else {"reasoning_values": []}
+                    allowed = capability["reasoning_values"]
+                    if not allowed:
+                        raise ProtocolError(f"{model_id} does not expose configurable reasoning_effort.")
+                    if parsed.reasoning_effort not in allowed:
+                        raise ProtocolError(f"Unsupported reasoning_effort for {model_id}; supported values: {', '.join(allowed)}.")
+                    updated = await conn.request(
+                        "session/set_config_option",
+                        {
+                            "sessionId": session_id,
+                            "configId": capability["reasoning_option_id"],
+                            "value": parsed.reasoning_effort,
+                        },
+                        timeout=15.0,
+                    )
+                    applied = reasoning_metadata(updated) if isinstance(updated, dict) else {}
+                    if applied.get("reasoning_default") != parsed.reasoning_effort:
+                        raise UpstreamError(502, "Antigravity did not apply the requested reasoning_effort.")
 
                 prompt_task = asyncio.create_task(
                     conn.request(

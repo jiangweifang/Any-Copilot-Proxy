@@ -49,45 +49,53 @@ def acp_command(binary: str, *, store: UserStore | None = None, profile_mode: st
     return cmd
 
 
-def extract_models(session_result: dict[str, Any] | None, init_result: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    discovered: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    config_option_id: str | None = None
-    reasoning_option_id: str | None = None
-    reasoning_values: list[str] = []
+def select_choices(option: dict[str, Any]) -> list[dict[str, Any]]:
+    choices = []
+    for item in option.get("options") or []:
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("value"), str):
+            choices.append(item)
+        elif isinstance(item.get("options"), list):
+            choices.extend(select_choices(item))
+    return choices
 
+
+def reasoning_metadata(result: dict[str, Any]) -> dict[str, Any]:
+    for option in result.get("configOptions") or []:
+        if not isinstance(option, dict):
+            continue
+        category = str(option.get("category") or option.get("id") or "").lower()
+        if category not in ("thought_level", "reasoning_effort", "reasoning"):
+            continue
+        option_id = option.get("id")
+        values = list(dict.fromkeys(choice["value"] for choice in select_choices(option) if choice["value"]))
+        if isinstance(option_id, str) and option_id and values:
+            return {
+                "reasoning_option_id": option_id,
+                "reasoning_values": values,
+                "reasoning_default": option.get("currentValue"),
+            }
+    return {"reasoning_values": []}
+
+
+def extract_models(session_result: dict[str, Any] | None, init_result: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    discovered: dict[str, dict[str, Any]] = {}
     sources = [item for item in (session_result, init_result) if isinstance(item, dict)]
 
-    for source in sources:
-        for opt in source.get("configOptions") or []:
-            if not isinstance(opt, dict):
-                continue
-            category = str(opt.get("category") or opt.get("id") or "").lower()
-            if category in ("thought_level", "reasoning_effort", "reasoning"):
-                reasoning_option_id = str(opt.get("id") or "")
-                reasoning_values = [
-                    str(choice["value"])
-                    for choice in (opt.get("options") or [])
-                    if isinstance(choice, dict) and isinstance(choice.get("value"), str)
-                ]
-
     def register(raw_id: str, name: str | None = None, *, config_id: str | None = None) -> None:
-        cleaned = raw_id.strip()
-        if not cleaned or cleaned in seen:
+        cleaned = raw_id.strip().removeprefix("agy/")
+        if not cleaned:
             return
-        seen.add(cleaned)
-        entry: dict[str, Any] = {
-            "id": cleaned if cleaned.startswith("agy/") else f"agy/{cleaned}",
-            "raw_id": cleaned[4:] if cleaned.startswith("agy/") else cleaned,
+        entry = discovered.setdefault(cleaned, {
+            "id": f"agy/{cleaned}",
+            "raw_id": cleaned,
             "name": (name or cleaned).strip(),
             "owned_by": "Google Antigravity",
-        }
+        })
         if config_id:
             entry["config_option_id"] = config_id
-        if reasoning_option_id:
-            entry["reasoning_option_id"] = reasoning_option_id
-            entry["reasoning_values"] = list(reasoning_values)
-        discovered.append(entry)
+            entry["name"] = (name or cleaned).strip()
 
     for source in sources:
         models_block = source.get("models")
@@ -106,11 +114,14 @@ def extract_models(session_result: dict[str, Any] | None, init_result: dict[str,
             category = str(opt.get("category") or opt.get("id") or "").lower()
             if category == "model":
                 config_option_id = str(opt.get("id") or "model")
-                for choice in opt.get("options") or []:
-                    if isinstance(choice, dict) and isinstance(choice.get("value"), str):
-                        register(choice["value"], choice.get("name"), config_id=config_option_id)
+                for choice in select_choices(opt):
+                    register(choice["value"], choice.get("name"), config_id=config_option_id)
 
-    return discovered
+    # ACP configOptions is the current model menu; retain the older IDs for routing only.
+    if any(model.get("config_option_id") for model in discovered.values()):
+        for model in discovered.values():
+            model["legacy"] = not bool(model.get("config_option_id"))
+    return list(discovered.values())
 
 
 def select_auth_method(init_result: dict[str, Any] | None) -> str:

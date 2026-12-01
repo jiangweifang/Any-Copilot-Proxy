@@ -17,7 +17,28 @@ def main() -> int:
     support_image = os.environ.get("FAKE_AGY_IMAGE", "1") == "1"
     session_counter = 0
     selected_model = "gemini-2.5-pro"
+    selected_effort = "high"
     permission_outcome = None
+
+    def config_options() -> list[dict]:
+        options = [{
+            "id": "model",
+            "category": "model",
+            "currentValue": selected_model,
+            "options": [
+                {"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
+                {"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"},
+                {"value": "plain", "name": "Plain"},
+            ],
+        }]
+        if selected_model != "plain":
+            values = ["low", "high", "extra"] if selected_model == "gemini-2.5-pro" else ["low", "high"]
+            options.append({
+                "id": "thought_level", "category": "thought_level",
+                "currentValue": selected_effort,
+                "options": [{"value": value, "name": value.title()} for value in values],
+            })
+        return options
 
     for raw in sys.stdin:
         line = raw.strip()
@@ -74,28 +95,20 @@ def main() -> int:
                 continue
             session_counter += 1
             sid = f"sess-{session_counter}"
-            if models_format == "configOptions":
+            if models_format in ("configOptions", "both"):
                 result = {
                     "sessionId": sid,
-                    "configOptions": [
-                        {
-                            "id": "model",
-                            "category": "model",
-                            "options": [
-                                {"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
-                                {"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"},
-                            ],
-                        },
-                        {
-                            "id": "thought_level",
-                            "category": "thought_level",
-                            "options": [
-                                {"value": "low", "name": "Low"},
-                                {"value": "high", "name": "High"},
-                            ],
-                        },
-                    ],
+                    "configOptions": config_options(),
                 }
+                if models_format == "both":
+                    result["models"] = {
+                        "currentModelId": "gemini-2.5-pro-high",
+                        "availableModels": [
+                            {"modelId": "gemini-2.5-pro-high", "name": "Gemini 2.5 Pro (High)"},
+                            {"modelId": "gemini-2.5-flash-high", "name": "Gemini 2.5 Flash (High)"},
+                            {"modelId": "plain", "name": "Plain"},
+                        ],
+                    }
             else:
                 result = {
                     "sessionId": sid,
@@ -109,12 +122,21 @@ def main() -> int:
                 }
             send({"jsonrpc": "2.0", "id": req_id, "result": result})
         elif method == "session/set_model":
+            if models_format in ("configOptions", "both") and params.get("modelId") in ("gemini-2.5-pro", "gemini-2.5-flash", "plain"):
+                send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Use the model config option"}})
+                continue
             selected_model = params.get("modelId", selected_model)
             send({"jsonrpc": "2.0", "id": req_id, "result": {}})
         elif method == "session/set_config_option":
             if params.get("configId") == "model":
                 selected_model = params.get("value", selected_model)
-            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif params.get("configId") == "thought_level":
+                if mode == "reject_reasoning":
+                    send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Thinking level rejected"}})
+                    continue
+                if mode != "ignore_reasoning":
+                    selected_effort = params.get("value")
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": config_options()}})
         elif method == "session/prompt":
             sid = params.get("sessionId")
             blocks = params.get("prompt") or []
@@ -190,6 +212,8 @@ def main() -> int:
                 },
             })
             reply_text = f"[{selected_model}] images={image_count} echo:{prompt_text}"
+            if models_format in ("configOptions", "both"):
+                reply_text += f" effort={selected_effort}"
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import socket
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import aiohttp
 
@@ -135,6 +137,55 @@ class AntigravityRoutingTests(unittest.IsolatedAsyncioTestCase):
             AntigravitySettings.from_data({"antigravity": {"profileMode": "unknown"}})
         with self.assertRaises(ValueError):
             AntigravitySettings.from_data({"antigravity": {"binaryPath": "bad\x00path"}})
+        for excluded in ("agy/plain", [None], [""], ["agy/"], ["other/model"]):
+            with self.subTest(excluded=excluded), self.assertRaises(ValueError):
+                AntigravitySettings.from_data({"antigravity": {"excludedModels": excluded}})
+        for context, output in ((512000, True), ("512000", 16000), (16000, 16000), (512000, 0), (-1, 16000)):
+            with self.subTest(context=context, output=output), self.assertRaises(ValueError):
+                AntigravitySettings.from_data({"antigravity": {"contextWindow": context, "maxOutputTokens": output}})
+
+    async def test_exclusions_refresh_catalog_and_survive_other_settings_updates(self):
+        self.agy_auth.save_authenticated()
+        with patch.dict(os.environ, {"FAKE_AGY_MODELS_FORMAT": "both"}):
+            before = await self.runtime.agy_models()
+            self.assertIn("agy/plain", [model["id"] for model in before])
+            await self.runtime.set_agy_settings({
+                "excludedModels": ["agy/plain"], "contextWindow": 512000, "maxOutputTokens": 16000,
+            })
+            saved = await self.runtime.set_agy_settings({"profileMode": "shared"})
+            self.assertEqual(saved["excludedModels"], ["agy/plain"])
+            self.assertEqual(saved["contextWindow"], 512000)
+            self.assertEqual(saved["maxOutputTokens"], 16000)
+            self.assertEqual(AntigravitySettings.load(self.root).excluded_models, ("agy/plain",))
+            after = await self.runtime.agy_models()
+            self.assertNotIn("agy/plain", [model["id"] for model in after])
+
+    async def test_catalog_distinguishes_reasoning_and_keeps_legacy_routing(self):
+        self.agy_auth.save_authenticated()
+        with patch.dict(os.environ, {"FAKE_AGY_MODELS_FORMAT": "both"}):
+            await self.runtime.start()
+            base = f"http://127.0.0.1:{self.port}/v1"
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"{base}/models") as response:
+                    self.assertEqual(response.status, 200)
+                    models = {model["id"]: model for model in (await response.json())["data"]}
+                self.assertEqual(set(models), {"agy/gemini-2.5-pro", "agy/gemini-2.5-flash", "agy/plain"})
+                self.assertEqual(models["agy/gemini-2.5-pro"]["supportsReasoningEffort"], ["low", "high", "extra"])
+                self.assertEqual(models["agy/gemini-2.5-flash"]["supportsReasoningEffort"], ["low", "high"])
+                self.assertFalse(models["agy/plain"]["thinking"])
+                self.assertEqual(models["agy/plain"]["supportsReasoningEffort"], [])
+                for model_id in ("agy/plain", "agy/gemini-2.5-pro-high"):
+                    async with session.post(f"{base}/chat/completions", json={
+                        "model": model_id, "messages": [{"role": "user", "content": "hello"}],
+                    }) as response:
+                        self.assertEqual(response.status, 200, await response.text())
+                        self.assertEqual((await response.json())["model"], model_id)
+                async with session.post(f"{base}/chat/completions", json={
+                    "model": "agy/gemini-2.5-flash", "reasoning_effort": "extra",
+                    "messages": [{"role": "user", "content": "hello"}], "stream": True,
+                }) as response:
+                    self.assertEqual(response.status, 400, await response.text())
+                    self.assertIn("supported values", (await response.json())["error"]["message"])
 
 
 if __name__ == "__main__":

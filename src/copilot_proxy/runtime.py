@@ -34,6 +34,24 @@ CONTROL_INVALID = "Service control data is invalid or incompatible. Check this i
 CONTROL_CONNECTION_ERRORS = (CONTROL_UNAVAILABLE, CONTROL_LEGACY, CONTROL_INVALID)
 
 
+def public_model(model: dict) -> dict:
+    result = {
+        "id": model["id"],
+        "name": model.get("name", model["id"]),
+        "object": "model",
+        "owned_by": model.get("owned_by", "GitHub Copilot"),
+    }
+    if model["id"].startswith("agy/"):
+        efforts = list(model.get("reasoning_values") or [])
+        result.update(
+            toolCalling=True, vision=bool(model.get("vision")),
+            thinking=bool(efforts), supportsReasoningEffort=efforts,
+        )
+        if efforts:
+            result["reasoningEffortFormat"] = "chat-completions"
+    return result
+
+
 def validate_control_record(control: Any) -> dict:
     if control is None:
         raise ConnectionError(CONTROL_UNAVAILABLE)
@@ -198,11 +216,16 @@ class Runtime:
 
     def agy_settings_dict(self) -> dict:
         settings = self.agy_settings()
-        return {"enabled": settings.enabled, "binaryPath": settings.binary_path, "profileMode": settings.profile_mode}
+        return {
+            "enabled": settings.enabled, "binaryPath": settings.binary_path,
+            "profileMode": settings.profile_mode, "excludedModels": list(settings.excluded_models),
+            "contextWindow": settings.context_window, "maxOutputTokens": settings.max_output_tokens,
+        }
 
     async def set_agy_settings(self, changes: dict) -> dict:
-        if not isinstance(changes, dict) or not changes or set(changes) - {"enabled", "binaryPath", "profileMode"}:
-            raise ValueError("Antigravity settings accept only enabled, binaryPath and profileMode.")
+        allowed = {"enabled", "binaryPath", "profileMode", "excludedModels", "contextWindow", "maxOutputTokens"}
+        if not isinstance(changes, dict) or not changes or set(changes) - allowed:
+            raise ValueError(f"Antigravity settings accept only {', '.join(sorted(allowed))}.")
         async with self.lifecycle:
             document = read_project_config(self.store.root)
             document["antigravity"] = {**document.get("antigravity", {}), **changes}
@@ -245,7 +268,7 @@ class Runtime:
             providers.append(("Antigravity", self.agy_models))
         for name, fetch in providers:
             try:
-                models.extend(await fetch(refresh))
+                models.extend(model for model in await fetch(refresh) if name != "Antigravity" or not model.get("legacy"))
             except (UpstreamError, aiohttp.ClientError, TimeoutError, ValueError) as error:
                 log.warning("%s model catalog unavailable: %s", name, safe_error(error))
                 errors.append(error)
@@ -774,8 +797,7 @@ class Runtime:
         try:
             if request.method == "GET" and request.path == "/v1/models":
                 models = await self.models()
-                return web.json_response({"object": "list", "data": [{"id": m["id"], "name": m.get("name", m["id"]),
-                                                                    "object": "model", "owned_by": m.get("owned_by", "GitHub Copilot")} for m in models]})
+                return web.json_response({"object": "list", "data": [public_model(model) for model in models]})
             port = request.transport.get_extra_info("sockname")[1]
             raw = request.path == "/v1/responses" and port == self.listener.bridge_port
             if request.method != "POST" or (request.path != "/v1/chat/completions" and not raw):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 import os
 from pathlib import Path
 import sys
@@ -9,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from copilot_proxy.antigravity import AntigravityAuth, AntigravityClient, build_subprocess_env, extract_models
-from copilot_proxy.chat_bridge import collect_chat
+from copilot_proxy.chat_bridge import ChatInput, collect_chat
+from copilot_proxy.antigravity.client import MAX_PROMPT_CHARS
 from copilot_proxy.config import AntigravitySettings, ProxySettings, UserStore
 from copilot_proxy.network import UpstreamError
 from copilot_proxy.protocol import ProtocolError
@@ -64,6 +66,87 @@ class AntigravityAcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m2[0]["id"], "agy/gemini-2.5-flash")
         self.assertEqual(m2[0]["config_option_id"], "model")
 
+    def test_config_menu_merges_duplicate_models_and_does_not_share_reasoning(self):
+        models = extract_models({
+            "models": {"availableModels": [{"modelId": "agy/plain"}, {"modelId": "example-high"}]},
+            "configOptions": [
+                {"id": "choose_model", "category": "model", "options": [
+                    {"group": "Models", "options": [{"value": "plain", "name": "Plain"}, {"value": "example"}]},
+                ]},
+                {"id": "effort", "category": "reasoning", "options": [{"value": "high"}]},
+            ],
+        })
+        by_id = {model["id"]: model for model in models}
+        self.assertEqual(len(models), 3)
+        self.assertEqual(by_id["agy/plain"]["config_option_id"], "choose_model")
+        self.assertFalse(by_id["agy/plain"]["legacy"])
+        self.assertTrue(by_id["agy/example-high"]["legacy"])
+        self.assertTrue(all("reasoning_values" not in model for model in models))
+
+    async def test_model_discovery_reads_capabilities_after_each_model_switch(self):
+        client = AntigravityClient(self.store, command_factory=fake_command_factory)
+        with patch.dict(os.environ, {"FAKE_AGY_MODELS_FORMAT": "both"}):
+            models = await client.models(self.settings, self.proxy)
+        by_id = {model["id"]: model for model in models}
+        self.assertEqual(by_id["agy/gemini-2.5-pro"]["reasoning_values"], ["low", "high", "extra"])
+        self.assertEqual(by_id["agy/gemini-2.5-flash"]["reasoning_values"], ["low", "high"])
+        self.assertEqual(by_id["agy/plain"]["reasoning_values"], [])
+        self.assertTrue(by_id["agy/plain"]["vision"])
+        self.assertTrue(by_id["agy/gemini-2.5-pro-high"]["legacy"])
+        self.assertEqual(by_id["agy/gemini-2.5-pro-high"]["reasoning_values"], [])
+
+    async def test_native_reasoning_uses_live_capabilities_not_prompt_hints(self):
+        client = AntigravityClient(self.store, command_factory=fake_command_factory)
+        with patch.dict(os.environ, {"FAKE_AGY_MODELS_FORMAT": "both"}):
+            models = await client.models(self.settings, self.proxy)
+            for model_id, effort in (("agy/gemini-2.5-flash", "low"), ("agy/gemini-2.5-pro", "extra")):
+                with self.subTest(model=model_id, effort=effort):
+                    model = next(model for model in models if model["id"] == model_id)
+                    model["reasoning_values"] = ["stale"]
+                    chunks = [chunk async for chunk in client.chat(self.settings, self.proxy, model, {
+                        "messages": [{"role": "user", "content": "hello"}], "reasoning_effort": effort,
+                    })]
+                    body = collect_chat(chunks, channel="Antigravity")
+                    content = body["choices"][0]["message"]["content"]
+                    self.assertIn(f"effort={effort}", content)
+                    self.assertNotIn("Requested response preferences", content)
+                    self.assertTrue(all(not chunk.get("warnings") for chunk in chunks))
+
+    async def test_configured_exclusions_are_not_probed_and_do_not_hide_other_plain_models(self):
+        client = AntigravityClient(self.store, command_factory=fake_command_factory)
+        settings = replace(self.settings, excluded_models=("agy/gemini-2.5-flash",))
+        with patch.dict(os.environ, {"FAKE_AGY_MODELS_FORMAT": "both"}), \
+                patch.object(client, "_select_model", wraps=client._select_model) as select:
+            models = await client.models(settings, self.proxy)
+        ids = [model["id"] for model in models]
+        self.assertNotIn("agy/gemini-2.5-flash", ids)
+        self.assertIn("agy/plain", ids)
+        self.assertNotIn("agy/gemini-2.5-flash", [call.args[-1]["id"] for call in select.await_args_list])
+        settings = replace(self.settings, excluded_models=("agy/gemini-2.5-pro", "agy/gemini-2.5-flash", "agy/plain"))
+        with patch.dict(os.environ, {"FAKE_AGY_MODELS_FORMAT": "both"}):
+            with self.assertRaisesRegex(UpstreamError, "after configured exclusions"):
+                await client.models(settings, self.proxy)
+
+    async def test_unsupported_reasoning_and_upstream_failures_do_not_generate(self):
+        client = AntigravityClient(self.store, command_factory=fake_command_factory)
+        with patch.dict(os.environ, {"FAKE_AGY_MODELS_FORMAT": "both"}):
+            models = await client.models(self.settings, self.proxy)
+            cases = [
+                ("agy/gemini-2.5-flash", "extra", "normal", ProtocolError, "supported values"),
+                ("agy/plain", "low", "normal", ProtocolError, "does not expose"),
+                ("agy/gemini-2.5-pro-high", "low", "normal", ProtocolError, "does not expose"),
+                ("agy/gemini-2.5-pro", ["low"], "normal", ProtocolError, "Invalid reasoning_effort"),
+                ("agy/gemini-2.5-pro", "low", "reject_reasoning", UpstreamError, "Thinking level rejected"),
+                ("agy/gemini-2.5-pro", "low", "ignore_reasoning", UpstreamError, "did not apply"),
+            ]
+            for model_id, effort, mode, error, message in cases:
+                with self.subTest(model=model_id, effort=effort, mode=mode), patch.dict(os.environ, {"FAKE_AGY_MODE": mode}):
+                    model = next(model for model in models if model["id"] == model_id)
+                    with self.assertRaisesRegex(error, message):
+                        _ = [chunk async for chunk in client.chat(self.settings, self.proxy, model, {
+                            "messages": [{"role": "user", "content": "hello"}], "reasoning_effort": effort,
+                        })]
+
     async def test_oauth_personal_authenticate_and_models(self):
         auth = AntigravityAuth(self.store, command_factory=fake_command_factory)
         result = await auth.authenticate(self.settings, self.proxy)
@@ -76,6 +159,22 @@ class AntigravityAcpTests(unittest.IsolatedAsyncioTestCase):
         models = await client.models(self.settings, self.proxy)
         self.assertEqual(len(models), 2)
         self.assertEqual(models[0]["owned_by"], "Google Antigravity")
+
+    async def test_large_antigravity_input_has_a_separate_bounded_character_limit(self):
+        client = AntigravityClient(self.store, command_factory=fake_command_factory)
+        model = {"id": "agy/gemini-2.5-pro", "raw_id": "gemini-2.5-pro"}
+        payload = {"messages": [{"role": "user", "content": "a" * (2 * 1024 * 1024 + 1)}]}
+        with patch.dict(os.environ, {"FAKE_AGY_MODE": "echo_proxy"}):
+            chunks = [chunk async for chunk in client.chat(self.settings, self.proxy, model, payload)]
+        self.assertEqual(collect_chat(chunks)["choices"][0]["message"]["content"], "proxy=DIRECT")
+        with self.assertRaisesRegex(ProtocolError, "2 Mi-character"):
+            ChatInput.parse(payload)
+        payload["messages"][0]["content"] = "a" * MAX_PROMPT_CHARS
+        parsed = ChatInput.parse(payload, channel="Antigravity", max_prompt_chars=MAX_PROMPT_CHARS)
+        self.assertEqual(len(parsed.prompt), MAX_PROMPT_CHARS)
+        payload["messages"][0]["content"] += "a"
+        with self.assertRaisesRegex(ProtocolError, "8 Mi-character"):
+            _ = [chunk async for chunk in client.chat(self.settings, self.proxy, model, payload)]
 
     async def test_chat_streaming_reasoning_and_non_streaming_collect(self):
         client = AntigravityClient(self.store, command_factory=fake_command_factory)

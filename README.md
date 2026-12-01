@@ -255,10 +255,10 @@ M365 参数边界：
 
 不增加渠道切换按钮。GitHub、M365 与 Antigravity 三个渠道共用 `http://127.0.0.1:4140/v1`，GitHub 保留原模型 ID，M365 使用 `m365/<上游模型ID>`，Antigravity 使用 `agy/<上游模型ID>`，按请求里的 `model` 区分来源，避免重名。
 
-- [VS Code 配置示例](examples/vscode-chatLanguageModels.json)：供应商数组，`vendor: customendpoint`，包含 `M365 Copilot` 与 `Google Antigravity` 两个供应商组，每个模型使用完整 Chat Completions URL。合并到 `%APPDATA%\Code\User\chatLanguageModels.json`，不要覆盖其他供应商。
+- [VS Code 配置示例](examples/vscode-chatLanguageModels.json)：供应商数组，`vendor: customendpoint`，包含 `M365 Copilot` 与 `Google Antigravity` 两个供应商组，每个模型使用完整 Chat Completions URL。Antigravity 请优先使用下述 `agy-vscode-config` 命令按当前账号自动生成，不需要逐个填写模型 ID 或思考档位。手动合并示例时不要覆盖其他供应商。
 - [WorkBuddy 配置示例](examples/workbuddy-models.json)：模型数组，包含 `m365/` 与 `agy/` 常用模型示例（Antigravity 模型已开启 `supportsReasoning: true`）。合并到 `%USERPROFILE%\.workbuddy\models.json`，保留已有 GitHub / 其他渠道。
 
-示例中使用的是实测查询到的常用模型 ID；不同订阅等级的可用列表可能不同，完整目录请直接访问 `http://127.0.0.1:4140/v1/models` 查看。`maxInputTokens: 128000` / `maxOutputTokens: 16000` 为默认客户端预算，**不是已经测得或官方保证的上下文上限**。API Key 为 `unused`，不要把浏览器令牌或其他服务的密钥填入示例。GitHub 原配置可继续保留；若也通过本项目代理 GitHub，则使用同一地址和目录中不带前缀的 ID。
+示例中使用的是实测查询到的常用模型 ID；不同订阅等级的可用列表可能不同，完整目录请直接访问 `http://127.0.0.1:4140/v1/models` 查看。M365 示例的 `maxInputTokens: 128000` / `maxOutputTokens: 16000` 为默认客户端预算；Antigravity VS Code 示例使用下述可配置的 512K 总预算，**都不是已经测得的上下文上限**。API Key 为 `unused`，不要把浏览器令牌或其他服务的密钥填入示例。GitHub 原配置可继续保留；若也通过本项目代理 GitHub，则使用同一地址和目录中不带前缀的 ID。
 
 开始测试时先选择 **M365 · 快速响应**，分别验证简单聊天、流式输出、工具调用后回传、图片理解。订阅模型可能有独立额度或租户限制，目录可见不保证所有模型已向账号开放。修改客户端配置后刷新模型列表或重新打开客户端。
 
@@ -300,6 +300,28 @@ python -m copilot_proxy.m365_copilot.benchmark --root <项目目录> --model m36
 - 通过官方 `agy` CLI 的无头 ACP 模式（`agy acp`，JSON-RPC 2.0 over `stdio`）与 `oauth-personal` Google OAuth 登录接入，直接使用个人 Google / Gemini 订阅额度，模型目录统一带 `agy/` 前缀，与 GitHub、M365 三渠道共用 `http://127.0.0.1:4140/v1`。
 - 网关模式仅提供对话推理：每次会话使用空临时目录作为 `cwd`，并自动拒绝来自 `agy` 的内置文件/终端权限请求（`session/request_permission`）；外部客户端传入的 `tools` 参数通过与 M365 相同的受校验 `<tool_call>` 文本协议转换为 OpenAI `tool_calls` 由客户端自行执行。
 - 支持桌面端「安装 agy CLI（实时下载与安装进度条）/ 启用 Antigravity 渠道 / 登录 Antigravity / Antigravity 设置」，以及 CLI 命令：`agy-install`、`agy-login`、`agy-logout`、`agy-status`。下载与调用均自动沿用已配置的上游 HTTP / SOCKS5 代理。
+- 模型 ID 与思考能力均从 ACP 动态发现，不维护模型名称白名单，也不根据名称后缀猜测能力。上游提供 `configOptions` 模型菜单时，逐个选择模型并读取其当前思考选项；支持独立思考等级的模型只展示基础模型，不支持的模型不声明可调思考能力。旧的固定档位 ID 仍可用于请求，但不再重复展示；仅提供旧模型目录的 CLI 仍保留原始列表。
+- `/v1/models` 中的 Antigravity 条目额外提供 `thinking`、`supportsReasoningEffort`、`toolCalling` 与 `vision`；支持思考档位时还提供 `reasoningEffortFormat: "chat-completions"`。没有可调思考选项时 `supportsReasoningEffort` 为空数组，不代表模型一定没有内部推理。目录沿用五分钟缓存；每次聊天在选择模型后重新校验实时能力，不依赖缓存的等级列表。
+- `reasoning_effort` 使用 ACP 原生配置，不再作为提示词模拟。不支持的模型或等级返回 `400`，上游拒绝或未应用配置则返回错误，不继续生成、不悄悄降级。不传该参数时沿用上游默认值。采样器与 token 限制仍仅作为提示传递。
+- Antigravity 的本地提示词保护上限为 8 Mi 字符，HTTP 请求体仍限制为 16 MiB；M365 保持原来的 2 Mi 字符限制。字符限制与模型 token 容量不是一回事，超限会明确报错，不自动裁剪历史。放宽字符限制只是避免较长输入被旧的本地阈值阻挡，不证明上游接受同等 token 数。
+
+#### 自动生成 VS Code 模型配置
+
+VS Code Custom Endpoint 的 URL 自动发现目前不会完整采用上游的思考等级元数据，因此不能只填写一个 URL 就保证思考菜单正确。使用同一个命令查询当前账号的全部模型及各自能力，批量生成配置，无需逐模型或逐档位维护：
+
+```powershell
+.\.venv\Scripts\python.exe -m copilot_proxy.cli agy-vscode-config --root . --output "$env:APPDATA\Code\User\chatLanguageModels.json"
+```
+
+不传 `--output` 时仅将生成的供应商数组输出到标准输出。指定输出文件时只更新 `Google Antigravity` / `customendpoint` 供应商的模型配置，保留其他供应商和已有供应商设置；文件必须是合法 JSON，重复的同名供应商会明确报错，不覆盖。该命令直接查询 ACP，不要求聊天网关正在运行，但需要启用 Antigravity、安装 CLI 并已登录；不会发送聊天生成请求。
+
+支持思考设置的基础模型自动写入实际支持的 `supportsReasoningEffort`，不支持的模型省略该字段。上下文预算读取 `adapter-config.json` 的 `antigravity.contextWindow`（输入加输出）与 `antigravity.maxOutputTokens`，同步时不会再恢复成写死的 128K 输入。当前配置与示例采用 **512000 总上下文 / 496000 输入 / 16000 输出**。未配置这两个字段的安装保留原来的 144000 总预算 / 128000 输入 / 16000 输出，避免升级时自动增加用量。
+
+[Antigravity 官方文档](https://antigravity.google/docs/models#gemini-4-neon) 标注 Neon 上限为 512K，因此不将所有模型一律宣称为支持 1M。这里的 512K 是用户选择的客户端预算，不是其他模型经此渠道实测的容量；ACP 目录未提供这些硬上限，上游隐藏提示、压缩策略与账号限制仍可能影响有效上下文。增加配置数字不会扩大模型本身的容量。
+
+上游新增模型或能力变化后重新运行同步命令即可，然后刷新 VS Code 模型列表。更新代理代码后，需要正常重启网关进程才能加载新逻辑。
+
+如需持久隐藏个别模型，在 `adapter-config.json` 的 `antigravity.excludedModels` 数组中填写完整的 `agy/` 模型 ID，再运行同步命令。排除项不参与能力探测、API 模型目录或配置生成，修改其他 Antigravity 设置时也会保留；移除排除项即可重新发现。程序没有内置模型黑名单，也不会把没有思考等级的模型当作不可用。上游目录可见不保证实际生成权限；该列表是用户选择，不是未经验证的账号权限判断。
 
 ```text
 python -m pip install -c constraints.txt -e ".[desktop]"

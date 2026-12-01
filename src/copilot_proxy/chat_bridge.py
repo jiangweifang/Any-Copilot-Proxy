@@ -48,6 +48,8 @@ class ChatInput:
         channel: str = "M365",
         max_images: int = 4,
         hint_warning: str | None = None,
+        native_reasoning: bool = False,
+        max_prompt_chars: int = MAX_PROMPT_CHARS,
     ) -> ChatInput:
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
@@ -169,20 +171,27 @@ class ChatInput:
         if hints:
             for key, value in hints.items():
                 if key == "reasoning_effort":
-                    if value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                    if (not isinstance(value, str) or not value.strip() or
+                            (not native_reasoning and value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"))):
                         raise ProtocolError("Invalid reasoning_effort.")
                     reasoning_effort = value
                 elif type(value) not in (int, float) or not math.isfinite(value):
                     raise ProtocolError(f"{key} must be a number.")
                 if key in ("max_tokens", "max_completion_tokens") and (type(value) is not int or value < 1):
                     raise ProtocolError(f"{key} must be a positive integer.")
+            if native_reasoning:
+                hints.pop("reasoning_effort", None)
+        if hints:
             prompt += "\n\nRequested response preferences: " + json.dumps(hints) + "."
             warnings.append(
                 hint_warning or
                 f"{channel} exposes no native sampler or token-limit control; generation preferences are prompt hints, not strict limits."
             )
-        if len(prompt) > MAX_PROMPT_CHARS:
-            raise ProtocolError(f"{channel} prompt exceeds the adapter's 2 Mi-character limit; reduce history or tool descriptions.")
+        if len(prompt) > max_prompt_chars:
+            raise ProtocolError(
+                f"{channel} prompt exceeds the adapter's {max_prompt_chars / (1024 * 1024):g} Mi-character limit; "
+                "reduce history or tool descriptions."
+            )
         return cls(prompt, images, tools, choice, parallel, warnings, reasoning_effort)
 
 
