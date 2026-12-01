@@ -130,6 +130,42 @@ class AntigravityRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.state, "signed-out")
         self.assertIsNone(self.runtime.runner)
 
+    async def test_malformed_tool_stream_persists_correlated_payload_free_diagnostics(self):
+        self.agy_auth.save_authenticated()
+        await self.runtime.set_logging(True)
+        await self.runtime.start()
+        payload = {
+            "model": "agy/gemini-2.5-pro",
+            "messages": [{"role": "user", "content": "private-chat-content"}],
+            "tools": [{"type": "function", "function": {
+                "name": "get_weather", "parameters": {
+                    "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
+                },
+            }}],
+        }
+        with patch.dict(os.environ, {"FAKE_AGY_MODE": "malformed_tool_call"}):
+            async with aiohttp.ClientSession() as session:
+                for streaming, status in ((True, 200), (False, 502)):
+                    with self.subTest(streaming=streaming):
+                        async with session.post(f"http://127.0.0.1:{self.port}/v1/chat/completions",
+                                                json={**payload, "stream": streaming}) as response:
+                            self.assertEqual(response.status, status)
+                            identity = response.headers["X-Request-ID"]
+                            body = await response.text()
+                            self.assertIn("malformed tool-call JSON", body)
+                            if streaming:
+                                self.assertIn("data: [DONE]", body)
+                                self.assertNotIn('"finish_reason": "tool_calls"', body)
+                            diagnostics = Path(self.runtime.status()["diagnosticLogFile"]).read_text(encoding="utf-8")
+                            records = [line for line in diagnostics.splitlines() if f"request={identity} " in line]
+                            self.assertEqual(len(records), 2)
+                            self.assertIn("reason=invalid_json", records[0])
+                            self.assertIn("provider=antigravity model=agy/gemini-2.5-pro", records[1])
+                            self.assertIn(f"error_status=502 stream_started={streaming}", records[1])
+                            for secret in ("private-chat-content", "private-argument", "private-reasoning"):
+                                self.assertNotIn(secret, diagnostics)
+        self.assertTrue(self.agy_auth.authenticated)
+
     def test_config_validation_rejects_invalid_antigravity_settings(self):
         with self.assertRaises(ValueError):
             AntigravitySettings.from_data({"antigravity": {"enabled": "yes"}})

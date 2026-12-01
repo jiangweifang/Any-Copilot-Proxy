@@ -16,11 +16,16 @@ from .config import UserStore
 
 request_id = ContextVar("copilot_request_id", default="-")
 log = logging.getLogger("copilot_proxy.requests")
+diagnostic_log = logging.getLogger("copilot_proxy.diagnostics")
 API_PATHS = frozenset(("/v1/models", "/v1/chat/completions", "/v1/responses"))
 REQUEST_ID = web.RequestKey("request_id", str)
 ROUTE_PROVIDER = web.RequestKey("route_provider", str)
 ROUTE_MODEL = web.RequestKey("route_model", str)
 API_FAILED = web.RequestKey("api_failed", bool)
+
+
+def safe_model_id(value: object) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.@/-]{1,160}", value) else "<unrecognized>"
 
 
 def redact(message: str) -> str:
@@ -52,8 +57,10 @@ class PrivateFormatter(logging.Formatter):
 class RuntimeLog:
     def __init__(self, store: UserStore):
         self.path = store.directory / "logs" / "gateway.log"
+        self.diagnostic_path = self.path.with_name("diagnostics.log")
         self.logger = logging.getLogger("copilot_proxy")
         self.handler: RotatingFileHandler | None = None
+        self.diagnostic_handler: RotatingFileHandler | None = None
         self.previous_level = self.logger.level
 
     @property
@@ -66,20 +73,33 @@ class RuntimeLog:
         if enabled:
             self.path.parent.mkdir(mode=0o700, exist_ok=True)
             handler = RotatingFileHandler(self.path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
-            handler.setFormatter(PrivateFormatter("%(asctime)s %(levelname)s %(name)s request=%(request_id)s %(message)s",
-                                                 datefmt="%Y-%m-%d %H:%M:%S"))
+            try:
+                diagnostic_handler = RotatingFileHandler(self.diagnostic_path, maxBytes=2 * 1024 * 1024,
+                                                         backupCount=3, encoding="utf-8")
+            except OSError:
+                handler.close()
+                raise
+            formatter = PrivateFormatter("%(asctime)s %(levelname)s %(name)s request=%(request_id)s %(message)s",
+                                         datefmt="%Y-%m-%d %H:%M:%S")
+            handler.setFormatter(formatter)
+            diagnostic_handler.setFormatter(formatter)
+            diagnostic_handler.setLevel(logging.WARNING)
+            diagnostic_handler.addFilter(logging.Filter(diagnostic_log.name))
             self.previous_level = self.logger.level
             self.logger.setLevel(logging.INFO)
             self.logger.addHandler(handler)
+            self.logger.addHandler(diagnostic_handler)
             self.handler = handler
+            self.diagnostic_handler = diagnostic_handler
             self.logger.info("Runtime file logging enabled.")
         else:
             self.logger.info("Runtime file logging disabled; existing files are retained.")
-            handler = self.handler
-            if handler is not None:
-                self.logger.removeHandler(handler)
-                handler.close()
+            for handler in (self.handler, self.diagnostic_handler):
+                if handler is not None:
+                    self.logger.removeHandler(handler)
+                    handler.close()
             self.handler = None
+            self.diagnostic_handler = None
             self.logger.setLevel(self.previous_level)
 
     def close(self):
@@ -115,9 +135,7 @@ async def request_logging(request: web.Request, handler):
         outcome = "cancelled"
         raise
     finally:
-        model = request.get(ROUTE_MODEL, "-")
-        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_.@/-]{1,160}", model):
-            model = "<unrecognized>"
+        model = safe_model_id(request.get(ROUTE_MODEL, "-"))
         log.info("API finished provider=%s model=%s status=%s outcome=%s duration_ms=%d",
                  request.get(ROUTE_PROVIDER, "-"), model, response.status if response is not None else "interrupted",
                  outcome, round((time.monotonic() - started) * 1000))

@@ -1,3 +1,4 @@
+import json
 import logging
 from pathlib import Path
 import tempfile
@@ -6,8 +7,10 @@ import unittest
 import aiohttp
 from aiohttp import web
 
+from copilot_proxy.chat_bridge import ChatInput, ToolStream
 from copilot_proxy.config import UserStore
 from copilot_proxy.logging_setup import API_FAILED, ROUTE_MODEL, ROUTE_PROVIDER, request_logging, response_request_id, runtime_logging
+from copilot_proxy.network import UpstreamError
 
 
 class LoggingTests(unittest.TestCase):
@@ -36,7 +39,8 @@ class LoggingTests(unittest.TestCase):
             store.ensure()
             with runtime_logging(store) as manager:
                 path = manager.path
-                handler = logging.getLogger("copilot_proxy").handlers[-1]
+                handler = manager.handler
+                self.assertIsNotNone(handler)
                 handler.maxBytes = 512
                 for index in range(50):
                     logging.getLogger("copilot_proxy.test").info("event=%d %s", index, "x" * 100)
@@ -62,6 +66,77 @@ class LoggingTests(unittest.TestCase):
                 self.assertIn("before-toggle", content)
                 self.assertIn("after-toggle", content)
                 self.assertNotIn("not-in-file-while-disabled", content)
+
+    def test_tool_diagnostics_persist_without_payloads_and_follow_logging_toggle(self):
+        payload = {"messages": [{"role": "user", "content": "private-chat-content"}], "tools": [{
+            "type": "function", "function": {"name": "echo", "parameters": {
+                "type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}}}]}
+        raw = '{"name":"echo","arguments":{"value":"private-argument\nsecret"}}'
+        with self.assertRaises(json.JSONDecodeError) as caught:
+            json.loads(raw)
+        position, line, column = caught.exception.pos, caught.exception.lineno, caught.exception.colno
+        with tempfile.TemporaryDirectory() as directory:
+            store = UserStore(Path(directory), Path(directory) / "user")
+            store.ensure()
+            old_handlers = list(logging.getLogger("copilot_proxy").handlers)
+            with runtime_logging(store, False) as manager:
+                path = manager.diagnostic_path
+                self.assertFalse(path.exists())
+                manager.set_enabled(True)
+                parser = ToolStream(ChatInput.parse(payload), channel="Antigravity")
+                with self.assertRaisesRegex(UpstreamError, "malformed tool-call JSON"):
+                    parser.push("<tool_call>" + raw + "</tool_call>")
+                logging.getLogger("copilot_proxy.test").warning("unrelated-event")
+                content = path.read_text(encoding="utf-8")
+                self.assertIn("channel=Antigravity reason=invalid_json", content)
+                self.assertIn(f"json_offset={position} json_line={line} json_column={column}", content)
+                self.assertIn("json_problem=unescaped_control", content)
+                self.assertIn("chunks=1", content)
+                for secret in ("private-chat-content", "private-argument", "secret", "unrelated-event"):
+                    self.assertNotIn(secret, content)
+                manager.set_enabled(False)
+                saved = path.read_bytes()
+                with self.assertRaises(UpstreamError):
+                    ToolStream(ChatInput.parse(payload)).push("<tool_call>" + raw + "</tool_call>")
+                self.assertEqual(path.read_bytes(), saved)
+            self.assertEqual(logging.getLogger("copilot_proxy").handlers, old_handlers)
+            with runtime_logging(store) as manager:
+                parser = ToolStream(ChatInput.parse(payload))
+                parser.push('<tool_call>{"name":"echo","arguments":{"value":"private-incomplete')
+                with self.assertRaisesRegex(UpstreamError, "incomplete tool call"):
+                    parser.finish()
+                content = manager.diagnostic_path.read_text(encoding="utf-8")
+                self.assertIn("reason=invalid_json", content)
+                self.assertIn("reason=incomplete_tool_call", content)
+                self.assertIn("in_string=True", content)
+                self.assertNotIn("private-incomplete", content)
+                parser = ToolStream(ChatInput.parse(payload))
+                with self.assertRaisesRegex(UpstreamError, "declared schema"):
+                    parser.push('<tool_call>{"name":"echo","arguments":{"value":{"private-key":"private-schema-value"}}}</tool_call>')
+                content = manager.diagnostic_path.read_text(encoding="utf-8")
+                self.assertIn("reason=tool_schema_mismatch", content)
+                self.assertNotIn("private-key", content)
+                self.assertNotIn("private-schema-value", content)
+            path.unlink()
+
+    def test_diagnostic_rotation_is_bounded_and_independent_of_routine_traffic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = UserStore(Path(directory), Path(directory) / "user")
+            store.ensure()
+            with runtime_logging(store) as manager:
+                self.assertIsNotNone(manager.handler)
+                self.assertIsNotNone(manager.diagnostic_handler)
+                manager.handler.maxBytes = 1024
+                manager.diagnostic_handler.maxBytes = 1024
+                for index in range(60):
+                    logging.getLogger("copilot_proxy.diagnostics").warning("synthetic-error=%d %s", index, "x" * 100)
+                files = list(manager.diagnostic_path.parent.glob("diagnostics.log*"))
+                self.assertEqual(len(files), 4)
+                self.assertTrue(all(path.stat().st_size <= 1024 for path in files))
+                saved = {path: path.read_bytes() for path in files}
+                for index in range(60):
+                    logging.getLogger("copilot_proxy.test").info("routine-event=%d %s", index, "x" * 100)
+                self.assertEqual({path: path.read_bytes() for path in files}, saved)
 
 
 class RequestLoggingTests(unittest.IsolatedAsyncioTestCase):

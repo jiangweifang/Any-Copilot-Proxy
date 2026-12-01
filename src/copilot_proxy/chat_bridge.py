@@ -10,6 +10,7 @@ import uuid
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 
+from .logging_setup import diagnostic_log
 from .network import UpstreamError
 from .protocol import ProtocolError
 
@@ -17,6 +18,7 @@ TOOL_OPEN = "<tool_call>"
 TOOL_CLOSE = "</tool_call>"
 MAX_PROMPT_CHARS = 2 * 1024 * 1024
 MAX_OUTPUT_CHARS = 256000
+MAX_TOOL_CHARS = 65536
 
 
 def local_schema(value, channel: str = "M365"):
@@ -203,43 +205,99 @@ class ToolStream:
         self.collecting = False
         self.calls = 0
         self.received = 0
+        self.chunks = 0
+        self.scan_pos = 0
+        self.in_string = False
+        self.escaped = False
+        self.embedded_closing_tags = 0
+
+    def _error(self, reason: str, message: str, error: Exception | None = None) -> UpstreamError:
+        json_error = error if isinstance(error, json.JSONDecodeError) else None
+        json_problem = {
+            "Expecting value": "expected_value",
+            "Expecting property name enclosed in double quotes": "expected_property",
+            "Expecting ':' delimiter": "expected_colon",
+            "Expecting ',' delimiter": "expected_comma",
+            "Extra data": "extra_data",
+            "Unterminated string starting at": "unterminated_string",
+            "Invalid control character at": "unescaped_control",
+            "Invalid \\escape": "invalid_escape",
+            "Invalid \\uXXXX escape": "invalid_unicode_escape",
+        }.get(json_error.msg, "other") if json_error else "-"
+        diagnostic_log.warning(
+            "Tool bridge failure channel=%s reason=%s chunks=%d received_chars=%d buffered_chars=%d "
+            "completed_calls=%d offered_tools=%d collecting=%s in_string=%s escaped=%s embedded_closing_tags=%d "
+            "error_type=%s json_offset=%s json_line=%s json_column=%s json_problem=%s",
+            self.channel, reason, self.chunks, self.received, len(self.buffer), self.calls, len(self.request.tools),
+            self.collecting, self.in_string, self.escaped, self.embedded_closing_tags,
+            type(error).__name__ if error is not None else "-",
+            json_error.pos if json_error else "-", json_error.lineno if json_error else "-", json_error.colno if json_error else "-",
+            json_problem,
+        )
+        return UpstreamError(502, f"{self.channel} {message}")
+
+    def _tool_end(self) -> int:
+        # A closing tag inside a JSON string is argument content, not a frame boundary.
+        while self.scan_pos < len(self.buffer):
+            char = self.buffer[self.scan_pos]
+            if char == "<" and not self.escaped:
+                candidate = self.buffer[self.scan_pos:self.scan_pos + len(TOOL_CLOSE)]
+                if TOOL_CLOSE.startswith(candidate):
+                    if len(candidate) < len(TOOL_CLOSE):
+                        break
+                    if not self.in_string:
+                        return self.scan_pos
+                    self.embedded_closing_tags += 1
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif char == "\\":
+                    self.escaped = True
+                elif char == '"':
+                    self.in_string = False
+            elif char == '"':
+                self.in_string = True
+            self.scan_pos += 1
+        return -1
 
     def push(self, text: str) -> list[dict]:
+        self.chunks += 1
         self.received += len(text)
         if self.received > MAX_OUTPUT_CHARS:
-            raise UpstreamError(502, f"{self.channel} output exceeded the adapter limit.")
+            raise self._error("output_limit", "output exceeded the adapter limit.")
         if not self.request.tools:
             return [{"content": text}] if text else []
         self.buffer += text
         result = []
         while self.buffer:
             if self.collecting:
-                end = self.buffer.find(TOOL_CLOSE)
+                end = self._tool_end()
+                if self.scan_pos > MAX_TOOL_CHARS:
+                    raise self._error("tool_size_limit", "tool arguments exceed 64 KiB.")
                 if end < 0:
-                    if len(self.buffer) > 65536:
-                        raise UpstreamError(502, f"{self.channel} tool arguments exceed 64 KiB.")
                     break
-                raw, self.buffer = self.buffer[:end], self.buffer[end + len(TOOL_CLOSE):]
+                raw = self.buffer[:end]
                 try:
                     call = json.loads(raw)
-                except (ValueError, RecursionError):
-                    raise UpstreamError(502, f"{self.channel} returned malformed tool-call JSON.") from None
+                except (ValueError, RecursionError) as error:
+                    raise self._error("invalid_json", "returned malformed tool-call JSON.", error) from None
                 if not isinstance(call, dict) or set(call) != {"name", "arguments"}:
-                    raise UpstreamError(502, f"{self.channel} returned an invalid tool call.")
+                    raise self._error("invalid_tool_call", "returned an invalid tool call.")
                 name, arguments = call["name"], call["arguments"]
                 if not isinstance(name, str) or name not in self.request.tools or not isinstance(arguments, dict):
-                    raise UpstreamError(502, f"{self.channel} requested an undeclared tool or invalid arguments.")
+                    raise self._error("undeclared_tool_or_arguments", "requested an undeclared tool or invalid arguments.")
                 if self.request.choice not in ("auto", "required") and name != self.request.choice:
-                    raise UpstreamError(502, f"{self.channel} did not honor the selected function.")
+                    raise self._error("tool_choice_mismatch", "did not honor the selected function.")
                 if self.calls and not self.request.parallel:
-                    raise UpstreamError(502, f"{self.channel} returned multiple calls when parallel_tool_calls is false.")
+                    raise self._error("parallel_tools_disabled", "returned multiple calls when parallel_tool_calls is false.")
                 try:
                     self.request.tools[name].validate(arguments)
-                except ValidationError:
-                    raise UpstreamError(502, f"{self.channel} tool arguments do not match the declared schema.") from None
+                except ValidationError as error:
+                    raise self._error("tool_schema_mismatch", "tool arguments do not match the declared schema.", error) from None
                 result.append({"tool_calls": [{"index": self.calls, "id": "call_" + uuid.uuid4().hex,
                                               "type": "function", "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}]})
                 self.calls += 1
+                self.buffer = self.buffer[end + len(TOOL_CLOSE):]
                 self.collecting = False
             else:
                 start = self.buffer.find(TOOL_OPEN)
@@ -248,6 +306,9 @@ class ToolStream:
                         result.append({"content": self.buffer[:start]})
                     self.buffer = self.buffer[start + len(TOOL_OPEN):]
                     self.collecting = True
+                    self.scan_pos = 0
+                    self.in_string = False
+                    self.escaped = False
                 else:
                     keep = 0
                     for length in range(1, min(len(self.buffer), len(TOOL_OPEN) - 1) + 1):
@@ -262,9 +323,9 @@ class ToolStream:
 
     def finish(self) -> list[dict]:
         if self.collecting or (self.buffer and TOOL_OPEN.startswith(self.buffer) and len(self.buffer) > 2):
-            raise UpstreamError(502, f"{self.channel} ended with an incomplete tool call.")
+            raise self._error("incomplete_tool_call", "ended with an incomplete tool call.")
         if self.request.choice not in ("none", "auto") and not self.calls:
-            raise UpstreamError(502, f"{self.channel} completed without the required function call.")
+            raise self._error("required_tool_missing", "completed without the required function call.")
         result = [{"content": self.buffer}] if self.buffer else []
         self.buffer = ""
         return result

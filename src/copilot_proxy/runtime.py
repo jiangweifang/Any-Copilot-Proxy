@@ -23,7 +23,7 @@ from .net_probe import detect_network_environment
 from .github_copilot.client import CopilotClient
 from .m365_copilot.auth import M365Auth
 from .m365_copilot.client import M365Client
-from .logging_setup import API_FAILED, ROUTE_MODEL, ROUTE_PROVIDER, RuntimeLog, request_logging, response_request_id, runtime_logging
+from .logging_setup import API_FAILED, ROUTE_MODEL, ROUTE_PROVIDER, RuntimeLog, diagnostic_log, request_logging, response_request_id, runtime_logging, safe_model_id
 from .protocol import ProtocolError, ResponseStream, read_events, to_chat, to_responses
 
 log = logging.getLogger(__name__)
@@ -169,6 +169,7 @@ class Runtime:
                 "deviceCode": self.device.user_code if self.device else None,
                 "verificationUri": self.device.verification_uri if self.device else None,
                 "logFile": str(self.store.directory / "logs" / "gateway.log"),
+                "diagnosticLogFile": str(self.log_manager.diagnostic_path),
                 "logging": {"enabled": LoggingSettings.load(self.store.root).enabled, "active": self.log_manager.enabled},
                 "m365": m365,
                 "antigravity": agy}
@@ -919,6 +920,12 @@ class Runtime:
             request[API_FAILED] = True
             failure = {"error": {"message": safe_error(error), "type": "copilot_adapter_error"}}
             log.warning("API request failed: %s", safe_error(error))
+            status = error.status if isinstance(error, (UpstreamError, web.HTTPException)) else 400 if isinstance(error, (ProtocolError, json.JSONDecodeError, KeyError, TypeError)) else 502
+            diagnostic_log.warning(
+                "API failure provider=%s model=%s error_type=%s error_status=%d stream_started=%s",
+                request.get(ROUTE_PROVIDER, "-"), safe_model_id(request.get(ROUTE_MODEL, "-")),
+                type(error).__name__, status, stream is not None and stream.prepared,
+            )
             if stream is not None and stream.prepared:
                 try:
                     await self.write_event(stream, failure)
@@ -926,7 +933,6 @@ class Runtime:
                 except (ConnectionResetError, aiohttp.ClientConnectionError):
                     log.info("Client disconnected before the stream error could be delivered.")
                 return stream
-            status = error.status if isinstance(error, (UpstreamError, web.HTTPException)) else 400 if isinstance(error, (ProtocolError, json.JSONDecodeError, KeyError, TypeError)) else 502
             return web.json_response(failure, status=status)
         finally:
             self.active_requests.discard(task)

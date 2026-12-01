@@ -169,7 +169,17 @@ def main() -> int:
                 send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
                 continue
 
-            if mode == "tool_call":
+            if mode in ("tool_call", "malformed_tool_call"):
+                text = '<tool_call>{"name":"get_weather","arguments":{"city":"Tokyo"}}</tool_call>'
+                if mode == "malformed_tool_call":
+                    send({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": sid, "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "private-reasoning"},
+                        }},
+                    })
+                    text = '<tool_call>{"name":"get_weather","arguments":{"city":"private-argument\ninvalid"}}</tool_call>'
                 send({
                     "jsonrpc": "2.0",
                     "method": "session/update",
@@ -177,7 +187,7 @@ def main() -> int:
                         "sessionId": sid,
                         "update": {
                             "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": '<tool_call>{"name":"get_weather","arguments":{"city":"Tokyo"}}</tool_call>'},
+                            "content": {"type": "text", "text": text},
                         },
                     },
                 })

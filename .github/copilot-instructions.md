@@ -34,6 +34,7 @@
   - 私有用户目录：保存登录凭据、界面语言（`ui.json`）、运行日志（`logs/gateway.log`）。凭据不得写入 `adapter-config.json`；不得读取其他 Copilot 工具或 VS Code 扩展共享的登录缓存。
 - **私有控制通道**：CLI / 桌面控制命令仅通过监听回环地址、带随机认证口令的私有通道通信，不得暴露到业务 HTTP 接口；`proxy-set` / `proxy-test` 从 stdin 读取 JSON，避免凭据出现在进程命令行。
 - **日志与脱敏**：`logs/gateway.log` 单文件上限 2 MiB、保留 3 个轮转文件（`.1`~`.3`）。**绝不记录**聊天正文、工具参数、图片、令牌、密钥或代理密码，并对常见凭据与 URL 查询参数脱敏。响应头带 `X-Request-ID` 对应日志 `request=`；流式请求若中途失败，即使 HTTP 状态为 200 也必须记录为 `outcome=error`。
+- **持久诊断**：`logs/diagnostics.log` 仅接收 `copilot_proxy.diagnostics` 的警告/错误，独立按 2 MiB + 3 个备份轮转、跨重启保留，跟随同一日志开关及卸载清理。只记录请求编号、渠道/模型、错误分类、JSON 字符位置/行列、分块与长度计数、解析状态；不得记录原始工具 JSON、思考正文或带参数内容的异常/堆栈。状态接口通过 `diagnosticLogFile` 暴露路径。
 - **网络安全**：TLS 校验始终启用；程序绝不自动修改系统防火墙、系统代理、网卡或路由；不强杀未知进程。
 
 ## 4. 渠道专属约束
@@ -50,6 +51,7 @@
   - 每次请求使用独立 BizChat 会话携带客户端历史，**不自动裁剪历史后重试**。
   - 本地保护上限：输入文本 + 工具定义 ≤ **2 Mi 字符**，输出适配 ≤ **256,000 字符**，同时受 16 MiB HTTP 限制；最多 4 张图片（单张 ≤ 10 MiB，支持 PNG/JPEG/GIF/WebP/BMP data URL；直连时支持公开 HTTPS URL，不跟随重定向、不访问私网）。
   - 工具调用通过受校验文本协议转 OpenAI `tool_calls`，网关**绝不执行**模型命令；支持 `tool_choice`（`auto`/`none`/`required`/指定函数）与 `parallel_tool_calls`，非法参数或未知工具明确报错。
+  - M365 / Antigravity 共用工具解析器必须识别 JSON 字符串与转义，不能将参数字符串中的 `</tool_call>` 当作结束标记；工具 JSON 的 65,536 字符上限与流分块方式无关。错误只记录脱敏结构元数据，不自动修补 JSON、重发生成或执行无效工具。
   - 仅支持 `n=1`；不支持 `stop`/`logprobs`/`seed`/严格 `response_format`；采样器与 token 限制仅作为提示传递并在日志及响应 `warnings` 说明；不编造 token 用量或独立推理内容；无权限返回错误、不降级模型。
 
 ### Google Antigravity (`agy/`)

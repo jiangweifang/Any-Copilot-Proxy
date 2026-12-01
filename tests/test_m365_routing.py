@@ -81,6 +81,49 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 ChatInput.parse({"messages": messages, **extra})
 
+    def test_tool_argument_tags_and_escaped_quotes_are_not_delimiters(self):
+        payload = {"messages": [{"role": "user", "content": "Use echo."}], "tools": [{
+            "type": "function", "function": {"name": "echo", "parameters": {
+                "type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}}}]}
+        values = ['Example: <tool_call>{"value":"quoted"}</tool_call>\nPath: C:\\tmp\\',
+                  'Escaped quote: "</tool_call>" and backslash: \\</tool_call>', "next call"]
+        text = "Before. " + "".join(
+            "<tool_call>" + json.dumps({"name": "echo", "arguments": {"value": value}}) + "</tool_call>"
+            for value in values
+        ) + " After."
+        for size in (1, 7, len(text)):
+            with self.subTest(chunk_size=size):
+                parser = ToolStream(ChatInput.parse(payload))
+                deltas = []
+                for offset in range(0, len(text), size):
+                    deltas.extend(parser.push(text[offset:offset + size]))
+                deltas.extend(parser.finish())
+                calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+                self.assertEqual([json.loads(call["function"]["arguments"])["value"] for call in calls], values)
+                self.assertEqual("".join(delta.get("content", "") for delta in deltas), "Before.  After.")
+
+    def test_tool_json_size_limit_is_independent_of_chunk_boundaries(self):
+        payload = {"messages": [{"role": "user", "content": "Use echo."}], "tools": [{
+            "type": "function", "function": {"name": "echo", "parameters": {"type": "object"}}}]}
+        empty = json.dumps({"name": "echo", "arguments": {"value": ""}})
+        for length in (65536, 65537):
+            raw = json.dumps({"name": "echo", "arguments": {"value": "x" * (length - len(empty))}})
+            text = "<tool_call>" + raw + "</tool_call>"
+            for chunks in ([text], [text[:-1], text[-1:]], [text[:100], text[100:]]):
+                with self.subTest(length=length, chunks=len(chunks)):
+                    parser = ToolStream(ChatInput.parse(payload))
+                    if length > 65536:
+                        with self.assertRaisesRegex(UpstreamError, "64 KiB"):
+                            for chunk in chunks:
+                                parser.push(chunk)
+                            parser.finish()
+                    else:
+                        deltas = []
+                        for chunk in chunks:
+                            deltas.extend(parser.push(chunk))
+                        deltas.extend(parser.finish())
+                        self.assertEqual(sum(len(delta.get("tool_calls", [])) for delta in deltas), 1)
+
     def test_snapshots_and_deltas_do_not_duplicate_text_and_fail_on_revision(self):
         parser = FrameDecoder(False)
         first = parser.consume({"type": 1, "arguments": [{"writeAtCursor": "O"}]})
