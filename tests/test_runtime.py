@@ -13,6 +13,7 @@ from aiohttp import web
 
 from copilot_proxy.config import InstanceLock, ListenerSettings, ProxySettings, UserStore
 from copilot_proxy.network import Network, UpstreamError
+from copilot_proxy.net_probe import evaluate_network_environment
 from copilot_proxy.github_copilot.client import CopilotClient, DeviceCode
 from copilot_proxy.platforms import clean_installation, install_startup, remove_startup
 from copilot_proxy.runtime import CONTROL_INVALID, CONTROL_LEGACY, CONTROL_UNAVAILABLE, ControlServer, Runtime, control_request
@@ -80,6 +81,30 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.http.close()
         await self.runtime.close()
         self.temp.cleanup()
+
+    async def test_network_environment_uses_current_proxy_off_event_loop_without_mutation(self):
+        import threading
+
+        original = (self.root / "adapter-config.json").read_bytes()
+        loop_thread = threading.get_ident()
+        threads = []
+
+        def detect(settings):
+            threads.append(threading.get_ident())
+            return evaluate_network_environment([], proxy_settings=settings).public()
+
+        with patch("copilot_proxy.runtime.detect_network_environment", side_effect=detect) as probe:
+            direct = await self.runtime.execute({"command": "network-env"})
+            self.assertEqual(direct["code"], "no_tun_direct")
+            settings = ProxySettings("socks5", "localhost", 1080, password="secret")
+            await self.runtime.network.replace(settings)
+            manual = await self.runtime.execute({"command": "network-env"})
+            probe.assert_called_with(settings)
+            self.assertEqual(manual["code"], "no_tun_with_proxy")
+            self.assertEqual(manual["proxyType"], "socks5")
+            self.assertNotIn("secret", json.dumps(manual))
+        self.assertTrue(all(thread != loop_thread for thread in threads))
+        self.assertEqual((self.root / "adapter-config.json").read_bytes(), original)
 
     async def test_api_catalog_routing_fallback_and_stream_errors(self):
         self.runtime.credentials = {"token": "private"}

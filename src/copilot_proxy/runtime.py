@@ -19,6 +19,7 @@ from .antigravity import AntigravityAuth, AntigravityClient, AntigravityInstalle
 from .chat_bridge import collect_chat
 from .config import AntigravitySettings, InstanceLock, ListenerSettings, LoggingSettings, M365Settings, ProxySettings, UserStore, atomic_write, read_project_config
 from .network import Network, UpstreamError
+from .net_probe import detect_network_environment
 from .github_copilot.client import CopilotClient
 from .m365_copilot.auth import M365Auth
 from .m365_copilot.client import M365Client
@@ -749,6 +750,8 @@ class Runtime:
             return await self.models(True)
         if command == "proxy-get":
             return self.network.settings.public()
+        if command == "network-env":
+            return await asyncio.to_thread(detect_network_environment, self.network.settings)
         if command == "listener-get":
             return self.listener_settings()
         if command == "listener-set":

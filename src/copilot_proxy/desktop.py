@@ -11,7 +11,8 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, QUrl, Si
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame,
                               QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-                              QProgressBar, QPushButton, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
+                              QProgressBar, QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon,
+                              QTabWidget, QVBoxLayout, QWidget)
 
 from .config import InstanceLock, ListenerSettings, UserStore
 from .i18n import TEXT, localize_message, tr
@@ -23,6 +24,18 @@ QWidget { background:#10131b; color:#e8eaf4; font-size:14px; }
 QMainWindow, QDialog { background:#10131b; }
 QFrame#card { background:#191e2a; border:1px solid #2b3346; border-radius:16px; }
 QFrame#card QLabel { background:transparent; }
+QFrame#section, QFrame#dangerCard { background:#191e2a; border:1px solid #2b3346; border-radius:12px; }
+QFrame#dangerCard { border-color:#73404e; }
+QFrame#section QLabel, QFrame#section QCheckBox, QFrame#dangerCard QLabel, QWidget#settingsPanel { background:transparent; }
+QLabel#sectionHeading { font-size:18px; font-weight:600; }
+QTabWidget::pane { border:0; }
+QTabBar::tab { background:#191e2a; color:#9da8c2; padding:12px 20px; border-bottom:2px solid transparent; }
+QTabBar::tab:selected { color:#e8eaf4; border-bottom-color:#9583ef; }
+QScrollArea { border:0; }
+QLabel#tunBadge { border-radius:8px; padding:8px; }
+QLabel#tunBadge[tone="ok"] { color:#9fe3bb; background:#203b31; }
+QLabel#tunBadge[tone="info"] { color:#b9a4ff; background:#29233e; }
+QLabel#tunBadge[tone="warning"] { color:#f3ca8d; background:#3b3020; }
 QLabel#heading { font-size:29px; font-weight:700; }
 QLabel#muted { color:#9da8c2; }
 QLabel#badge { color:#b9a4ff; background:#29233e; border-radius:9px; padding:7px 12px; }
@@ -137,21 +150,24 @@ class Dispatcher(QObject):
         self.error.emit(key, error)
 
 
-class ProxyDialog(QDialog):
-    def __init__(self, store, parent=None):
+class ProxyPanel(QWidget):
+    saved = Signal()
+
+    def __init__(self, store, parent=None, *, autoload=True):
         super().__init__(parent)
+        self.setObjectName("settingsPanel")
         self.language = parent.language if isinstance(parent, MainWindow) else store.read("ui", {}).get("language", "zh")
         self.raw_message = ""
         self.message_kind = "plain"
-        self.setWindowTitle("Network settings - Any-Copilot-Proxy")
-        self.resize(530, 500)
+        self.loaded = False
+        self.busy = False
         self.dispatch = Dispatcher(store, self)
         self.dispatch.result.connect(self.completed)
         self.dispatch.error.connect(self.failed)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 25, 28, 25)
         layout.setSpacing(16)
-        self.heading = label("", "heading")
+        self.heading = label("", "sectionHeading")
         self.subtitle = label("", "muted")
         layout.addWidget(self.heading)
         layout.addWidget(self.subtitle)
@@ -180,33 +196,49 @@ class ProxyDialog(QDialog):
         self.save = QPushButton("Save and apply")
         self.save.setObjectName("primary")
         self.cancel = QPushButton("Cancel")
+        self.cancel.hide()
         for button in (self.test, self.save, self.cancel):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.test.clicked.connect(lambda: self.submit("proxy-test"))
         self.save.clicked.connect(lambda: self.submit("proxy-set"))
-        self.cancel.clicked.connect(self.reject)
         self.kind.currentTextChanged.connect(self.update_fields)
         if isinstance(parent, MainWindow):
             parent.language_changed.connect(self.retranslate)
         self.retranslate(self.language)
         self.update_fields()
-        self.dispatch.request("proxy-get", {"command": "proxy-get"})
+        if autoload:
+            self.load()
+
+    def load(self):
+        if not self.loaded and not self.busy:
+            self.busy = True
+            if self.message_kind != "saved":
+                self.message_kind = "working"
+                self.render_message()
+            self.update_fields()
+            self.dispatch.request("proxy-get", {"command": "proxy-get"})
 
     def update_fields(self):
-        enabled = self.kind.currentData() != "none"
+        ready = self.loaded and not self.busy
+        enabled = ready and self.kind.currentData() != "none"
         for field in (self.host, self.port, self.username, self.password, self.keep):
             field.setEnabled(enabled)
+        self.kind.setEnabled(ready)
+        for button in (self.test, self.save):
+            button.setEnabled(ready)
+        self.cancel.setEnabled(not self.busy)
 
     def submit(self, command):
+        if not self.loaded or self.busy:
+            return
         if command == "proxy-set" and not confirm(self, self.language, "apply_title", "apply_body"):
             return
         request = {"command": command, "keepPassword": self.keep.isChecked() and not self.password.text(),
                    "proxy": {"type": self.kind.currentData(), "host": self.host.text(), "port": self.port.value(),
                              "username": self.username.text(), "password": self.password.text()}}
-        self.test.setEnabled(False)
-        self.save.setEnabled(False)
-        self.cancel.setEnabled(False)
+        self.busy = True
+        self.update_fields()
         self.message_kind = "working"
         self.render_message()
         self.dispatch.request(command, request)
@@ -219,23 +251,31 @@ class ProxyDialog(QDialog):
             self.port.setValue(result.get("port", 8080))
             self.username.setText(result.get("username", ""))
             self.keep.setChecked(result.get("hasPassword", False))
+            self.loaded = True
+            if self.message_kind == "working":
+                self.message_kind, self.raw_message = "plain", ""
+                self.render_message()
         elif command == "proxy-set":
             self.message_kind, self.raw_message = "saved", result.get("message", "")
             self.render_message()
             self.password.clear()
-            self.dispatch.request("proxy-get", {"command": "proxy-get"})
+            self.loaded = False
+            self.busy = False
+            self.load()
+            self.saved.emit()
+            return
         else:
             self.message_kind, self.raw_message = "plain", result["message"]
             self.render_message()
-        for button in (self.test, self.save, self.cancel):
-            button.setEnabled(True)
+        self.busy = False
+        self.update_fields()
 
     @Slot(str, str)
     def failed(self, command, error):
         self.message_kind, self.raw_message = "plain", error
         self.render_message()
-        for button in (self.test, self.save, self.cancel):
-            button.setEnabled(True)
+        self.busy = False
+        self.update_fields()
 
 
     def render_message(self):
@@ -247,7 +287,7 @@ class ProxyDialog(QDialog):
     def retranslate(self, language):
         self.language = language
         self.setWindowTitle(tr(language, "network") + " - Any-Copilot-Proxy")
-        self.heading.setText(tr(language, "network"))
+        self.heading.setText(tr(language, "net_proxy_title"))
         self.subtitle.setText(tr(language, "proxy_subtitle"))
         self.kind.setItemText(0, tr(language, "direct"))
         self.host.setPlaceholderText(tr(language, "server_placeholder"))
@@ -261,25 +301,45 @@ class ProxyDialog(QDialog):
         self.render_message()
 
 
-class ListenerDialog(QDialog):
-    applied = Signal(object)
-
+class ProxyDialog(QDialog):
     def __init__(self, store, parent=None):
         super().__init__(parent)
+        self.resize(530, 500)
+        self.panel = ProxyPanel(store, parent)
+        QVBoxLayout(self).addWidget(self.panel)
+        self.panel.cancel.show()
+        self.panel.cancel.clicked.connect(self.reject)
+        if isinstance(parent, MainWindow):
+            parent.language_changed.connect(self.retranslate)
+        self.retranslate(self.panel.language)
+
+    def retranslate(self, language):
+        self.setWindowTitle(tr(language, "network") + " - Any-Copilot-Proxy")
+
+    def reject(self):
+        if not self.panel.busy:
+            super().reject()
+
+
+class ListenerPanel(QWidget):
+    applied = Signal(object)
+
+    def __init__(self, store, parent=None, *, autoload=True):
+        super().__init__(parent)
+        self.setObjectName("settingsPanel")
         self.language = parent.language if isinstance(parent, MainWindow) else store.read("ui", {}).get("language", "zh")
         self.bridge_port = 4141
         self.busy = False
         self.loaded = False
         self.message_key, self.raw_message = "listener_loading", ""
         self.saved_url = ""
-        self.resize(540, 370)
         self.dispatch = Dispatcher(store, self)
         self.dispatch.result.connect(self.completed)
         self.dispatch.error.connect(self.failed)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 25, 28, 25)
         layout.setSpacing(16)
-        self.heading = label("", "heading")
+        self.heading = label("", "sectionHeading")
         self.description = label("", "muted")
         layout.addWidget(self.heading)
         layout.addWidget(self.description)
@@ -300,19 +360,23 @@ class ListenerDialog(QDialog):
         self.save.setObjectName("primary")
         self.save.setEnabled(False)
         self.cancel = QPushButton()
+        self.cancel.hide()
         buttons.addWidget(self.save)
         buttons.addWidget(self.cancel)
         layout.addLayout(buttons)
         self.save.clicked.connect(self.submit)
-        self.cancel.clicked.connect(self.reject)
         if isinstance(parent, MainWindow):
             parent.language_changed.connect(self.retranslate)
         self.retranslate(self.language)
-        self.dispatch.request("listener-get", {"command": "listener-get"})
+        self.host.setEnabled(False)
+        self.port.setEnabled(False)
+        if autoload:
+            self.load()
 
-    def reject(self):
-        if not self.busy:
-            super().reject()
+    def load(self):
+        if not self.loaded and not self.busy:
+            self.busy = True
+            self.dispatch.request("listener-get", {"command": "listener-get"})
 
     def submit(self):
         if self.busy or not self.loaded:
@@ -348,8 +412,8 @@ class ListenerDialog(QDialog):
         self.busy = False
         self.save.setEnabled(self.loaded)
         self.cancel.setEnabled(True)
-        self.host.setEnabled(True)
-        self.port.setEnabled(True)
+        self.host.setEnabled(self.loaded)
+        self.port.setEnabled(self.loaded)
         self.retranslate(self.language)
 
     @Slot(str, str)
@@ -358,8 +422,8 @@ class ListenerDialog(QDialog):
         self.message_key, self.raw_message = None, error
         self.save.setEnabled(self.loaded)
         self.cancel.setEnabled(True)
-        self.host.setEnabled(True)
-        self.port.setEnabled(True)
+        self.host.setEnabled(self.loaded)
+        self.port.setEnabled(self.loaded)
         self.render_message()
 
     def render_message(self):
@@ -369,7 +433,7 @@ class ListenerDialog(QDialog):
     def retranslate(self, language):
         self.language = language
         self.setWindowTitle(tr(language, "listener") + " - Any-Copilot-Proxy")
-        self.heading.setText(tr(language, "listener"))
+        self.heading.setText(tr(language, "net_listener_title"))
         self.description.setText(tr(language, "listener_description"))
         self.form_layout.labelForField(self.host).setText(tr(language, "listener_host"))
         self.form_layout.labelForField(self.port).setText(tr(language, "listener_port"))
@@ -377,6 +441,120 @@ class ListenerDialog(QDialog):
         self.save.setText(tr(language, "save"))
         self.cancel.setText(tr(language, "cancel"))
         self.render_message()
+
+
+class ListenerDialog(QDialog):
+    applied = Signal(object)
+
+    def __init__(self, store, parent=None):
+        super().__init__(parent)
+        self.resize(540, 370)
+        self.panel = ListenerPanel(store, parent)
+        QVBoxLayout(self).addWidget(self.panel)
+        self.panel.cancel.show()
+        self.panel.cancel.clicked.connect(self.reject)
+        self.panel.applied.connect(self.applied)
+        if isinstance(parent, MainWindow):
+            parent.language_changed.connect(self.retranslate)
+        self.retranslate(self.panel.language)
+
+    def retranslate(self, language):
+        self.setWindowTitle(tr(language, "listener") + " - Any-Copilot-Proxy")
+
+    def reject(self):
+        if not self.panel.busy:
+            super().reject()
+
+
+class TunStatusPanel(QWidget):
+    def __init__(self, store, parent):
+        super().__init__(parent)
+        self.setObjectName("settingsPanel")
+        self.language = parent.language
+        self.environment = None
+        self.raw_error = ""
+        self.busy = False
+        self.refresh_pending = False
+        self.dispatch = Dispatcher(store, self)
+        self.dispatch.result.connect(self.completed)
+        self.dispatch.error.connect(self.failed)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 25, 28, 25)
+        self.heading = label("", "sectionHeading")
+        self.subtitle = label("", "muted")
+        self.badge = label("", "tunBadge")
+        self.advice = label()
+        self.details = label("", "muted")
+        self.refresh_button = QPushButton()
+        for widget in (self.heading, self.subtitle, self.badge, self.advice, self.details, self.refresh_button):
+            layout.addWidget(widget)
+        self.refresh_button.clicked.connect(self.refresh)
+        parent.language_changed.connect(self.retranslate)
+        self.retranslate(self.language)
+
+    def refresh(self):
+        if self.busy:
+            self.refresh_pending = True
+            return
+        self.busy = True
+        self.raw_error = ""
+        self.refresh_button.setEnabled(False)
+        self.retranslate(self.language)
+        self.dispatch.request("network-env", {"command": "network-env"})
+
+    @Slot(str, object)
+    def completed(self, command, result):
+        self.environment = result
+        self.raw_error = result.get("error", "")
+        self._finished()
+
+    @Slot(str, str)
+    def failed(self, command, error):
+        self.environment = None
+        self.raw_error = error
+        self._finished()
+
+    def _finished(self):
+        self.busy = False
+        self.refresh_button.setEnabled(True)
+        self.retranslate(self.language)
+        if self.refresh_pending:
+            self.refresh_pending = False
+            self.refresh()
+
+    @Slot(str)
+    def retranslate(self, language):
+        self.language = language
+        self.heading.setText(tr(language, "net_tun_title"))
+        self.subtitle.setText(tr(language, "net_tun_subtitle"))
+        self.refresh_button.setText(tr(language, "net_tun_refresh"))
+        result = self.environment or {}
+        code = result.get("code", "probe_unknown")
+        if self.busy:
+            self.badge.setText(tr(language, "net_tun_checking"))
+            self.advice.clear()
+            self.details.clear()
+        else:
+            self.badge.setText(tr(language, code))
+            adapters = result.get("adapters", [])
+            names = ", ".join(adapter["name"] for adapter in adapters)
+            proxy = result.get("systemProxy", {})
+            self.advice.setText(tr(language, code + "_hint", adapters=names, proxy=proxy.get("address", "")))
+            lines = [tr(language, "net_tun_adapter_detail", name=adapter["name"],
+                        description=adapter["description"],
+                        ips=", ".join(adapter["ipv4"]) or tr(language, "net_no_ipv4"),
+                        route=tr(language, "net_route_default" if adapter["defaultRoute"] else "net_route_partial"))
+                     for adapter in adapters]
+            if proxy.get("enabled"):
+                lines.append(tr(language, "net_tun_sysproxy_detail", address=proxy["address"], source=proxy["source"]))
+            if self.raw_error:
+                lines.append(localize_message(language, self.raw_error))
+            self.details.setText("\n".join(lines))
+        tone = "ok" if code == "tun_direct_ok" else "info" if code in (
+            "partial_tun_with_proxy", "no_tun_with_proxy") else "warning"
+        self.badge.setProperty("tone", "info" if self.busy else tone)
+        self.badge.style().unpolish(self.badge)
+        self.badge.style().polish(self.badge)
 
 
 class M365Dialog(QDialog):
@@ -604,13 +782,13 @@ class MainWindow(QMainWindow):
         self.dispatch.error.connect(self.failed)
         self.setWindowTitle("Any-Copilot-Proxy")
         self.setWindowIcon(app_icon())
-        self.resize(880, 740)
+        self.resize(900, 820)
         self.setMinimumSize(740, 550)
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(34, 28, 34, 28)
-        layout.setSpacing(20)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
         header = QHBoxLayout()
         titles = QVBoxLayout()
         titles.addWidget(label("Any-Copilot-Proxy", "heading"))
@@ -618,11 +796,6 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.subtitle)
         header.addLayout(titles)
         header.addStretch()
-        self.language_box = QComboBox()
-        self.language_box.addItem("简体中文", "zh")
-        self.language_box.addItem("English", "en")
-        self.language_box.setCurrentIndex(self.language_box.findData(self.language))
-        header.addWidget(self.language_box, alignment=Qt.AlignmentFlag.AlignTop)
         self.badge = label("CONNECTING", "badge")
         self.badge.setFixedHeight(36)
         header.addWidget(self.badge, alignment=Qt.AlignmentFlag.AlignTop)
@@ -630,8 +803,8 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         content = QVBoxLayout(card)
-        content.setContentsMargins(24, 24, 24, 24)
-        content.setSpacing(14)
+        content.setContentsMargins(20, 16, 20, 16)
+        content.setSpacing(10)
         self.service_label = label()
         content.addWidget(self.service_label)
         self.address = label("http://127.0.0.1:4140/v1")
@@ -642,39 +815,83 @@ class MainWindow(QMainWindow):
         content.addWidget(self.detail)
         actions = QHBoxLayout()
         self.start_button, self.stop_button = QPushButton("Start service"), QPushButton("Stop")
-        self.enable_startup_button = QPushButton()
-        self.disable_startup_button = QPushButton()
+        self.setup_button = QPushButton()
         self.start_button.setObjectName("primary")
         actions.addWidget(self.start_button)
         actions.addWidget(self.stop_button)
-        actions.addWidget(self.enable_startup_button)
-        actions.addWidget(self.disable_startup_button)
+        actions.addWidget(self.setup_button)
         actions.addStretch()
         content.addLayout(actions)
         layout.addWidget(card)
+        self.tabs = QTabWidget()
+        self.section_titles = {}
+        self.tab_keys = ("tab_channels", "tab_network", "tab_app")
+        pages = []
+        for key in self.tab_keys:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            page = QWidget()
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(0, 12, 8, 0)
+            page_layout.setSpacing(12)
+            scroll.setWidget(page)
+            self.tabs.addTab(scroll, tr(self.language, key))
+            pages.append(page_layout)
+        channels, network, app_settings = pages
+        layout.addWidget(self.tabs, 1)
+
+        def section(page_layout, title=None, *, danger=False):
+            frame = QFrame()
+            frame.setObjectName("dangerCard" if danger else "section")
+            body = QVBoxLayout(frame)
+            body.setContentsMargins(20, 16, 20, 16)
+            body.setSpacing(12)
+            if title:
+                heading = label("", "sectionHeading")
+                self.section_titles[title] = heading
+                body.addWidget(heading)
+            page_layout.addWidget(frame)
+            return body
+
+        github = section(channels, "channel_github")
         self.account = label("", "muted")
-        layout.addWidget(self.account)
+        github.addWidget(self.account)
         row = QHBoxLayout()
         self.login_button = QPushButton("Sign in to GitHub")
         self.logout_button = QPushButton("Sign out")
         self.login_button.hide()
         self.logout_button.hide()
-        self.proxy_button = QPushButton("Network settings")
-        self.listener_button = QPushButton()
-        for button in (self.login_button, self.logout_button, self.proxy_button, self.listener_button):
+        for button in (self.login_button, self.logout_button):
             row.addWidget(button)
-        layout.addLayout(row)
+        row.addStretch()
+        github.addLayout(row)
+        self.device_code = QLineEdit()
+        self.device_code.setReadOnly(True)
+        self.device_code.setPlaceholderText("Your device code will appear here")
+        self.open_browser = QPushButton("Open GitHub authorization")
+        self.cancel_login = QPushButton("Cancel sign-in")
+        github.addWidget(self.device_code)
+        self.device_code.hide()
+        login_row = QHBoxLayout()
+        for widget in (self.open_browser, self.cancel_login):
+            login_row.addWidget(widget)
+            widget.hide()
+        login_row.addStretch()
+        github.addLayout(login_row)
+        m365 = section(channels, "channel_m365")
         m365_row = QHBoxLayout()
         self.m365_switch = QCheckBox()
         self.m365_switch.setEnabled(False)
         self.m365_account = label("", "muted")
         self.m365_button = QPushButton()
         m365_row.addWidget(self.m365_switch)
-        m365_row.addWidget(self.m365_account, 1)
-        m365_row.addWidget(self.m365_button)
-        layout.addLayout(m365_row)
+        m365_row.addStretch()
+        m365.addLayout(m365_row)
+        m365.addWidget(self.m365_account)
+        m365.addWidget(self.m365_button, alignment=Qt.AlignmentFlag.AlignLeft)
         self.m365_switch.clicked.connect(self.toggle_m365)
         self.m365_button.clicked.connect(self.show_m365)
+        agy = section(channels, "channel_agy")
         agy_row = QHBoxLayout()
         self.agy_switch = QCheckBox()
         self.agy_switch.setEnabled(False)
@@ -692,14 +909,16 @@ class MainWindow(QMainWindow):
         self.agy_cancel_button.hide()
         self.agy_logout_button.hide()
         agy_row.addWidget(self.agy_switch)
-        agy_row.addWidget(self.agy_account, 1)
-        agy_row.addWidget(self.agy_install_button)
-        agy_row.addWidget(self.agy_cancel_install_button)
-        agy_row.addWidget(self.agy_login_button)
-        agy_row.addWidget(self.agy_cancel_button)
-        agy_row.addWidget(self.agy_logout_button)
-        agy_row.addWidget(self.agy_settings_button)
-        layout.addLayout(agy_row)
+        agy_row.addStretch()
+        agy.addLayout(agy_row)
+        agy.addWidget(self.agy_account)
+        agy_actions = QHBoxLayout()
+        for button in (self.agy_install_button, self.agy_cancel_install_button, self.agy_login_button,
+                       self.agy_cancel_button, self.agy_logout_button):
+            agy_actions.addWidget(button)
+        agy_actions.addStretch()
+        agy.addLayout(agy_actions)
+        agy.addWidget(self.agy_settings_button, alignment=Qt.AlignmentFlag.AlignLeft)
         agy_progress_row = QHBoxLayout()
         self.agy_progress_bar = QProgressBar()
         self.agy_progress_bar.setRange(0, 100)
@@ -709,7 +928,7 @@ class MainWindow(QMainWindow):
         self.agy_progress_label.hide()
         agy_progress_row.addWidget(self.agy_progress_bar)
         agy_progress_row.addWidget(self.agy_progress_label, 1)
-        layout.addLayout(agy_progress_row)
+        agy.addLayout(agy_progress_row)
         self.agy_switch.clicked.connect(self.toggle_agy)
         self.agy_install_button.clicked.connect(lambda: self.request("agy-install"))
         self.agy_cancel_install_button.clicked.connect(lambda: self.request("agy-cancel-install"))
@@ -717,40 +936,56 @@ class MainWindow(QMainWindow):
         self.agy_cancel_button.clicked.connect(lambda: self.request("agy-cancel-login"))
         self.agy_logout_button.clicked.connect(self.agy_logout)
         self.agy_settings_button.clicked.connect(self.show_agy)
-        self.device_code = QLineEdit()
-        self.device_code.setReadOnly(True)
-        self.device_code.setPlaceholderText("Your device code will appear here")
-        self.open_browser = QPushButton("Open GitHub authorization")
-        self.cancel_login = QPushButton("Cancel sign-in")
-        login_row = QHBoxLayout()
-        for widget in (self.device_code, self.open_browser, self.cancel_login):
-            login_row.addWidget(widget)
-            widget.hide()
-        layout.addLayout(login_row)
-        self.notice = label("First time? Configure a proxy if needed, then choose Finish setup.", "muted")
-        layout.addWidget(self.notice)
-        layout.addStretch()
-        footer = QHBoxLayout()
-        self.setup_button = QPushButton("Finish setup / enable login startup")
-        self.remove_button = QPushButton("Uninstall")
-        self.remove_button.setObjectName("danger")
-        footer.addWidget(self.setup_button)
+        self.tun_panel = TunStatusPanel(store, self)
+        self.proxy_panel = ProxyPanel(store, self, autoload=False)
+        self.listener_panel = ListenerPanel(store, self, autoload=False)
+        for panel in (self.tun_panel, self.proxy_panel, self.listener_panel):
+            body = section(network)
+            body.setContentsMargins(0, 0, 0, 0)
+            body.addWidget(panel)
+        self.proxy_panel.saved.connect(self.tun_panel.refresh)
+        self.listener_panel.applied.connect(lambda result: self.completed("listener-set", result))
+
+        language = section(app_settings, "app_language_title")
+        self.language_hint = label("", "muted")
+        self.language_box = QComboBox()
+        self.language_box.addItem("简体中文", "zh")
+        self.language_box.addItem("English", "en")
+        self.language_box.setCurrentIndex(self.language_box.findData(self.language))
+        language.addWidget(self.language_hint)
+        language.addWidget(self.language_box)
+        startup = section(app_settings, "app_startup_title")
+        self.startup_status = label("", "muted")
+        startup.addWidget(self.startup_status)
+        startup_actions = QHBoxLayout()
+        self.enable_startup_button = QPushButton()
+        self.disable_startup_button = QPushButton()
+        startup_actions.addWidget(self.enable_startup_button)
+        startup_actions.addWidget(self.disable_startup_button)
+        startup_actions.addStretch()
+        startup.addLayout(startup_actions)
+        logs = section(app_settings, "app_logs_title")
         self.logging_switch = QCheckBox()
         self.logging_switch.setEnabled(False)
         self.logs_button = QPushButton()
-        footer.addWidget(self.logging_switch)
-        footer.addWidget(self.logs_button)
-        footer.addStretch()
-        footer.addWidget(self.remove_button)
-        layout.addLayout(footer)
+        logs.addWidget(self.logging_switch)
+        logs.addWidget(self.logs_button)
+        uninstall = section(app_settings, "app_uninstall_title", danger=True)
+        self.uninstall_hint = label("", "muted")
+        self.remove_button = QPushButton()
+        self.remove_button.setObjectName("danger")
+        uninstall.addWidget(self.uninstall_hint)
+        uninstall.addWidget(self.remove_button)
+        for page in pages:
+            page.addStretch()
+        self.notice = label("First time? Configure a proxy if needed, then choose Finish setup.", "muted")
+        layout.addWidget(self.notice)
         self.start_button.clicked.connect(lambda: self.request("start"))
         self.stop_button.clicked.connect(self.stop_service)
         self.enable_startup_button.clicked.connect(self.enable_startup)
         self.disable_startup_button.clicked.connect(self.disable_startup)
         self.login_button.clicked.connect(self.login)
         self.logout_button.clicked.connect(self.logout)
-        self.proxy_button.clicked.connect(self.show_proxy)
-        self.listener_button.clicked.connect(self.show_listener)
         self.setup_button.clicked.connect(self.setup)
         self.remove_button.clicked.connect(self.uninstall)
         self.logging_switch.clicked.connect(self.toggle_logging)
@@ -763,7 +998,10 @@ class MainWindow(QMainWindow):
             self.tray = QSystemTrayIcon(self.windowIcon(), self)
             self.tray.setToolTip("Any-Copilot-Proxy")
             menu = QMenu()
-            for key, callback in (("dashboard", self.showNormal), ("network", self.show_proxy), ("listener", self.show_listener), ("quit", self.quit)):
+            for key, callback in (("dashboard", self.showNormal),
+                                  ("tab_channels", lambda: self.show_tab(0)),
+                                  ("tab_network", lambda: self.show_tab(1)),
+                                  ("tab_app", lambda: self.show_tab(2)), ("quit", self.quit)):
                 action = menu.addAction(tr(self.language, key))
                 action.triggered.connect(callback)
                 self.tray_actions[key] = action
@@ -772,6 +1010,7 @@ class MainWindow(QMainWindow):
             self.tray.show()
         self.retranslate()
         self.language_box.currentIndexChanged.connect(self.change_language)
+        self.tabs.currentChanged.connect(self.tab_changed)
         self.timer = QTimer(self)
         self.timer.setInterval(1500)
         self.timer.timeout.connect(lambda: self.request("status"))
@@ -837,15 +1076,27 @@ class MainWindow(QMainWindow):
             self.login()
 
     def show_proxy(self):
-        dialog = ProxyDialog(self.store, self)
-        dialog.setStyleSheet(STYLE)
-        dialog.exec()
+        self.show_tab(1)
+        self.tabs.widget(1).ensureWidgetVisible(self.proxy_panel)
 
     def show_listener(self):
-        dialog = ListenerDialog(self.store, self)
-        dialog.setStyleSheet(STYLE)
-        dialog.applied.connect(lambda result: self.completed("listener-set", result))
-        dialog.exec()
+        self.show_tab(1)
+        self.tabs.widget(1).ensureWidgetVisible(self.listener_panel)
+
+    def show_tab(self, index):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if self.tabs.currentIndex() == index:
+            self.tab_changed(index)
+        else:
+            self.tabs.setCurrentIndex(index)
+
+    def tab_changed(self, index):
+        if index == 1 and self.manager_connected:
+            self.proxy_panel.load()
+            self.listener_panel.load()
+            self.tun_panel.refresh()
 
     def show_m365(self):
         dialog = M365Dialog(self.store, self)
@@ -923,6 +1174,7 @@ class MainWindow(QMainWindow):
             self.exiting = True
             QApplication.instance().quit()
             return
+        reconnected = not self.manager_connected
         self.manager_connected = True
         if self.notice_source in ("status", "manager", "connection"):
             self.set_notice("control_connected")
@@ -931,6 +1183,8 @@ class MainWindow(QMainWindow):
         if command in ("start", "stop"):
             self.service_busy = False
         self.render_status()
+        if reconnected:
+            self.tab_changed(self.tabs.currentIndex())
         self.authenticated = result.get("githubAuthenticated", result["authenticated"])
         pending = result["loginState"] == "pending"
         self.logout_button.setVisible(self.authenticated)
@@ -1179,10 +1433,14 @@ class MainWindow(QMainWindow):
                          self.last_status["loginState"] != "pending" and state in ("stopped", "error"))
         self.start_button.setEnabled(can_start and not self.service_busy)
         self.stop_button.setEnabled(state == "running" and not self.service_busy)
-        self.listener_button.setEnabled(self.manager_connected and not self.service_busy and state not in ("starting", "stopping"))
-        self.proxy_button.setEnabled(self.manager_connected)
+        self.listener_panel.setEnabled(self.manager_connected and not self.service_busy and state not in ("starting", "stopping"))
+        self.proxy_panel.setEnabled(self.manager_connected)
+        self.tun_panel.setEnabled(self.manager_connected)
 
     def render_startup_controls(self):
+        key = ("app_startup_checking" if self.startup_enabled is None or self.startup_busy else
+               "app_startup_enabled" if self.startup_enabled else "app_startup_disabled")
+        self.startup_status.setText(tr(self.language, key))
         self.enable_startup_button.setVisible(self.startup_enabled is not True)
         self.disable_startup_button.setVisible(self.startup_enabled is True)
         enabled = self.startup_enabled is not None and not self.startup_busy
@@ -1212,11 +1470,16 @@ class MainWindow(QMainWindow):
     def retranslate(self):
         self.subtitle.setText(tr(self.language, "subtitle"))
         self.service_label.setText(tr(self.language, "service"))
+        for index, key in enumerate(self.tab_keys):
+            self.tabs.setTabText(index, tr(self.language, key))
+        for key, heading in self.section_titles.items():
+            heading.setText(tr(self.language, key))
+        self.language_hint.setText(tr(self.language, "app_language_hint"))
+        self.uninstall_hint.setText(tr(self.language, "app_uninstall_hint"))
         for key, button in (("start", self.start_button), ("stop", self.stop_button), ("login", self.login_button),
-                            ("logout", self.logout_button), ("network", self.proxy_button), ("open_github", self.open_browser),
+                            ("logout", self.logout_button), ("open_github", self.open_browser),
                             ("cancel_login", self.cancel_login), ("setup", self.setup_button), ("uninstall", self.remove_button),
-                            ("enable_startup", self.enable_startup_button), ("disable_startup", self.disable_startup_button),
-                            ("listener", self.listener_button)):
+                            ("enable_startup", self.enable_startup_button), ("disable_startup", self.disable_startup_button)):
             button.setText(tr(self.language, key))
         self.m365_switch.setText(tr(self.language, "m365_sync"))
         self.m365_switch.setToolTip(tr(self.language, "m365_sync_hint"))

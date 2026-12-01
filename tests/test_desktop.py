@@ -7,10 +7,12 @@ import unittest
 from unittest.mock import patch
 
 try:
-    from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
+    from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox, QPushButton, QSystemTrayIcon
     from PySide6.QtTest import QTest
-    from copilot_proxy.desktop import Dispatcher, ListenerDialog, M365Dialog, MainWindow, ProxyDialog
+    from copilot_proxy.desktop import Dispatcher, ListenerDialog, M365Dialog, MainWindow, ProxyDialog, STYLE
     from copilot_proxy.config import UserStore
+    from copilot_proxy.config import ProxySettings
+    from copilot_proxy.net_probe import AdapterInfo, SystemProxyInfo, evaluate_network_environment
     from copilot_proxy.runtime import CONTROL_UNAVAILABLE
     HAS_QT = True
 except ImportError:
@@ -74,7 +76,8 @@ class DesktopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(Dispatcher, "request"):
             store = UserStore(Path(directory), Path(directory) / "user")
             window = MainWindow(store, testing=True)
-            first, second = ProxyDialog(store, window), ProxyDialog(store, window)
+            first_dialog, second_dialog = ProxyDialog(store, window), ProxyDialog(store, window)
+            first, second = first_dialog.panel, second_dialog.panel
             status = {"state": "running", "baseUrl": "http://127.0.0.1:4140/v1", "authenticated": True,
                       "loginState": "idle", "message": "", "deviceCode": None}
             window.dispatch.result.emit("status", status)
@@ -87,7 +90,7 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(first.keep.isChecked())
             self.assertIn("unavailable", second.message.text())
             self.assertEqual(window.address.text(), status["baseUrl"])
-            for widget in (first, second, window):
+            for widget in (first_dialog, second_dialog, window):
                 widget.close()
                 widget.deleteLater()
 
@@ -97,7 +100,9 @@ class DesktopTests(unittest.TestCase):
             store.ensure()
             store.write("settings", {"proxy": {"type": "none"}})
             window = MainWindow(store, testing=True)
-            dialog = ProxyDialog(store, window)
+            wrapper = ProxyDialog(store, window)
+            dialog = wrapper.panel
+            dialog.completed("proxy-get", {"type": "none"})
             self.assertEqual(window.language, "zh")
             self.assertEqual(window.start_button.text(), "启动服务")
             self.assertEqual(dialog.save.text(), "保存并应用")
@@ -119,7 +124,8 @@ class DesktopTests(unittest.TestCase):
             window.language_box.setCurrentIndex(window.language_box.findData("zh"))
             self.assertEqual(dialog.test.text(), "测试连接")
             self.assertEqual(window.login_button.text(), "登录 GitHub")
-            for widget in (dialog, window, restored):
+            dialog.failed("proxy-test", "Connection unavailable")
+            for widget in (wrapper, window, restored):
                 widget.close()
                 widget.deleteLater()
 
@@ -311,7 +317,8 @@ class DesktopTests(unittest.TestCase):
     def test_listener_dialog_validates_confirms_and_preserves_unrelated_fields(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(Dispatcher, "request") as request:
             window = MainWindow(UserStore(Path(directory)), testing=True)
-            dialog = ListenerDialog(window.store, window)
+            wrapper = ListenerDialog(window.store, window)
+            dialog = wrapper.panel
             self.assertFalse(dialog.save.isEnabled())
             dialog.completed("listener-get", {"host": "127.0.0.1", "port": 4140, "bridgePort": 4141})
             request.reset_mock()
@@ -332,7 +339,7 @@ class DesktopTests(unittest.TestCase):
             self.assertFalse(dialog.save.isEnabled())
             self.assertFalse(dialog.cancel.isEnabled())
             applied = []
-            dialog.applied.connect(applied.append)
+            wrapper.applied.connect(applied.append)
             result = {"state": "running", "baseUrl": "http://127.0.0.2:4240/v1"}
             dialog.completed("listener-set", result)
             self.assertEqual(applied, [result])
@@ -340,8 +347,8 @@ class DesktopTests(unittest.TestCase):
             dialog.retranslate("en")
             self.assertEqual(dialog.save.text(), "Save and apply")
             self.assertIn("4141", dialog.compatibility.text())
-            dialog.close()
-            dialog.deleteLater()
+            wrapper.close()
+            wrapper.deleteLater()
             window.close()
             window.deleteLater()
 
@@ -379,7 +386,9 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(window.logout_button.isHidden())
             self.assertFalse(window.start_button.isEnabled())
             self.assertFalse(window.stop_button.isEnabled())
-            self.assertFalse(window.listener_button.isEnabled())
+            self.assertFalse(window.listener_panel.isEnabled())
+            self.assertFalse(window.proxy_panel.isEnabled())
+            self.assertFalse(window.tun_panel.isEnabled())
             window.language_box.setCurrentIndex(window.language_box.findData("en"))
             self.assertEqual(window.badge.text(), "UNKNOWN")
             window.completed("status", status)
@@ -390,5 +399,154 @@ class DesktopTests(unittest.TestCase):
             window.failed("startup-disable", "Permission denied")
             window.completed("status", status)
             self.assertEqual(window.notice.text(), "Permission denied")
+            window.close()
+            window.deleteLater()
+
+    def test_tabs_panels_and_tun_advice_follow_language_without_overwriting_edits(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Dispatcher, "request") as request:
+            window = MainWindow(UserStore(Path(directory), Path(directory) / "user"), testing=True)
+            self.assertEqual([window.tabs.tabText(i) for i in range(3)], ["模型渠道", "网络设置", "应用设置"])
+            self.assertFalse(window.proxy_panel.isEnabled())
+            status = {"state": "running", "authenticated": True, "loginState": "idle",
+                      "baseUrl": "http://127.0.0.1:4140/v1", "message": "", "deviceCode": None}
+            window.completed("status", status)
+            window.tabs.setCurrentIndex(1)
+            self.assertEqual([call.args[0] for call in request.call_args_list],
+                             ["proxy-get", "listener-get", "network-env"])
+            window.proxy_panel.completed("proxy-get", {"type": "http", "host": "localhost", "port": 8080})
+            window.listener_panel.completed("listener-get", {"host": "127.0.0.1", "port": 4140, "bridgePort": 4141})
+            environment = evaluate_network_environment(
+                [AdapterInfo("sing-tun", "Wintun", ipv4=("198.18.0.1",))], default_if_name="sing-tun").public()
+            window.tun_panel.completed("network-env", environment)
+            window.proxy_panel.host.setText("unsaved.example")
+            window.proxy_panel.password.setText("unsaved-secret")
+            window.listener_panel.port.setValue(5150)
+            request.reset_mock()
+            window.completed("status", status)
+            window.language_box.setCurrentIndex(window.language_box.findData("en"))
+            self.assertEqual([window.tabs.tabText(i) for i in range(3)],
+                             ["Model channels", "Network settings", "App settings"])
+            self.assertEqual(window.proxy_panel.save.text(), "Save and apply")
+            self.assertEqual(window.listener_panel.heading.text(), "Local listener")
+            self.assertEqual(window.section_titles["app_language_title"].text(), "Interface language")
+            self.assertEqual(window.tun_panel.badge.text(), "Using a virtual adapter (TUN)")
+            self.assertIn("sing-tun", window.tun_panel.advice.text())
+            self.assertIn("198.18.0.1", window.tun_panel.details.text())
+            self.assertEqual(window.proxy_panel.host.text(), "unsaved.example")
+            self.assertEqual(window.proxy_panel.password.text(), "unsaved-secret")
+            self.assertEqual(window.listener_panel.port.value(), 5150)
+            request.assert_not_called()
+            window.listener_panel.completed("listener-set", {**status, "baseUrl": "http://127.0.0.1:5150/v1"})
+            self.assertEqual(window.address.text(), "http://127.0.0.1:5150/v1")
+            window.language_box.setCurrentIndex(window.language_box.findData("zh"))
+            self.assertEqual(window.tun_panel.badge.text(), "正在利用虚拟网卡（TUN）出站")
+            window.close()
+            window.deleteLater()
+
+    def test_tun_refresh_and_proxy_save_queue_fresh_detection_and_show_errors(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Dispatcher, "request") as request:
+            window = MainWindow(UserStore(Path(directory)), testing=True)
+            status = {"state": "running", "authenticated": True, "loginState": "idle",
+                      "baseUrl": "http://127.0.0.1:4140/v1", "message": "", "deviceCode": None}
+            window.completed("status", status)
+            window.tabs.setCurrentIndex(1)
+            panel = window.tun_panel
+            self.assertFalse(panel.refresh_button.isEnabled())
+            window.proxy_panel.completed("proxy-get", {"type": "none"})
+            request.reset_mock()
+            window.proxy_panel.completed("proxy-set", {"message": ""})
+            self.assertTrue(panel.refresh_pending)
+            result = evaluate_network_environment([], system_proxy=SystemProxyInfo(
+                True, "127.0.0.1:10808", "Windows")).public()
+            panel.completed("network-env", result)
+            self.assertEqual(request.call_args.args[1], {"command": "network-env"})
+            self.assertTrue(panel.busy)
+            panel.completed("network-env", result)
+            self.assertIn("127.0.0.1:10808", panel.advice.text())
+            self.assertIn("127.0.0.1:10808", panel.details.text())
+            panel.refresh_button.click()
+            self.assertEqual(request.call_args.args[1], {"command": "network-env"})
+            panel.failed("network-env", "Permission denied")
+            self.assertEqual(panel.badge.text(), "网络环境尚未确认")
+            self.assertIn("Permission denied", panel.details.text())
+            self.assertTrue(panel.refresh_button.isEnabled())
+            window.proxy_panel.completed("proxy-get", {"type": "none"})
+            self.assertTrue(window.proxy_panel.save.isEnabled())
+            window.close()
+            window.deleteLater()
+
+    def test_tun_renders_every_decision_and_reconnect_does_not_reload_edited_forms(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Dispatcher, "request") as request:
+            window = MainWindow(UserStore(Path(directory)), testing=True)
+            status = {"state": "running", "authenticated": True, "loginState": "idle",
+                      "baseUrl": "http://127.0.0.1:4140/v1", "message": "", "deviceCode": None}
+            window.completed("status", status)
+            window.tabs.setCurrentIndex(1)
+            window.proxy_panel.completed("proxy-get", {"type": "none"})
+            window.listener_panel.completed("listener-get", {"host": "127.0.0.1", "port": 4140, "bridgePort": 4141})
+            for adapters, default in (([], ""), ([AdapterInfo("tun0", ipv4=("10.0.0.1",))], ""),
+                                      ([AdapterInfo("tun0", ipv4=("10.0.0.1",))], "tun0")):
+                for kind in ("none", "http"):
+                    result = evaluate_network_environment(adapters, default_if_name=default,
+                                                          proxy_settings=ProxySettings(kind)).public()
+                    window.tun_panel.completed("network-env", result)
+                    self.assertTrue(window.tun_panel.badge.text())
+                    self.assertTrue(window.tun_panel.advice.text())
+                    if adapters:
+                        self.assertIn("tun0", window.tun_panel.details.text())
+            window.listener_panel.port.setValue(5150)
+            window.failed("status", CONTROL_UNAVAILABLE)
+            request.reset_mock()
+            window.completed("status", status)
+            request.assert_called_once_with("network-env", {"command": "network-env"})
+            self.assertEqual(window.listener_panel.port.value(), 5150)
+            window.close()
+            window.deleteLater()
+
+    def test_minimum_window_size_fits_each_tab_in_both_languages(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Dispatcher, "request"):
+            window = MainWindow(UserStore(Path(directory), Path(directory) / "user"), testing=True)
+            window.setStyleSheet(STYLE)
+            window.resize(740, 550)
+            window.completed("status", {
+                "state": "running", "authenticated": False, "loginState": "pending",
+                "baseUrl": "http://127.0.0.1:4140/v1", "deviceCode": "USER-CODE",
+                "m365": {"syncEnabled": True, "username": "test@example.invalid"},
+                "antigravity": {"enabled": True, "binaryFound": False, "install": {
+                    "state": "running", "stage": "downloading", "percent": 50,
+                    "downloadedBytes": 1048576, "totalBytes": 2097152}},
+            })
+            window.show()
+            for language in ("en", "zh"):
+                window.language_box.setCurrentIndex(window.language_box.findData(language))
+                for index in range(3):
+                    with self.subTest(language=language, tab=index):
+                        window.tabs.setCurrentIndex(index)
+                        QTest.qWait(20)
+                        scroll = window.tabs.widget(index)
+                        self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                        for button in scroll.findChildren(QPushButton):
+                            if button.isVisible():
+                                self.assertGreaterEqual(button.width(), button.fontMetrics().horizontalAdvance(button.text()))
+                        for text in scroll.findChildren(QLabel):
+                            if text.isVisible():
+                                self.assertGreaterEqual(text.height(), text.heightForWidth(text.width()), text.text())
+            window.close()
+            window.deleteLater()
+
+    def test_tray_actions_open_each_tab_and_follow_language(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Dispatcher, "request"), \
+                patch.object(Dispatcher, "work"), patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True), \
+                patch.object(QSystemTrayIcon, "show"):
+            window = MainWindow(UserStore(Path(directory), Path(directory) / "user"))
+            self.assertEqual(list(window.tray_actions), ["dashboard", "tab_channels", "tab_network", "tab_app", "quit"])
+            for index, key in enumerate(window.tab_keys):
+                window.tray_actions[key].trigger()
+                self.assertEqual(window.tabs.currentIndex(), index)
+                self.assertTrue(window.isVisible())
+            window.language_box.setCurrentIndex(window.language_box.findData("en"))
+            self.assertEqual(window.tray_actions["tab_network"].text(), "Network settings")
+            window.timer.stop()
+            window.exiting = True
             window.close()
             window.deleteLater()
